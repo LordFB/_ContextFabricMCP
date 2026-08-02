@@ -1,0 +1,36 @@
+{
+  "name": "context-fabric",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local compiler for software-system context",
+  "author": "Context Fabric Contributors",
+  "license": "UNLICENSED",
+  "main": "dist/apps/desktop/main.js",
+  "scripts": {
+    "build:desktop-graph": "esbuild src/apps/desktop/live-graph.ts --bundle --minify --platform=browser --target=chrome120 --format=iife --global-name=ContextFabricGraph --outfile=src/apps/desktop/live-graph.bundle.js",
+    "build": "npm run build:desktop-graph && tsc -p tsconfig.json",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "benchmark": "npm run build && node dist/benchmarks/large-project.js",
+    "benchmark:scale": "npm run build && node dist/benchmarks/large-index.js",
+    "package:desktop": "npm run build && node scripts/package-desktop.mjs",
+    "package:matrix": "npm run build && node scripts/package-desktop.mjs --matrix",
+    "start:headless": "npm run build && node dist/apps/headless.js",
+    "start:desktop": "npm run build && electron ."
+  },
+  "dependencies": {
+    "@cosmos.gl/graph": "^3.4.0",
+    "@types/pg": "^8.20.3",
+    "pg": "^8.22.0",
+    "pngjs": "^7.0.0",
+    "typescript": "^5.8.0",
+    "yaml": "^2.8.0"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.0.4",
+    "@types/node": "^22.0.0",
+    "@types/pngjs": "^6.0.5",
+    "electron": "^43.2.0",
+    "esbuild": "^0.25.8"
+  }
+}

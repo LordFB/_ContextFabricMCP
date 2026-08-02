@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.context-fabric/
+*.log
+.test-context-fabric-*/
+.context-fabric-benchmark-*/
+.context-fabric-large-index-*/
+release/
+.electron-package-cache/
+.darwin-template-*/
