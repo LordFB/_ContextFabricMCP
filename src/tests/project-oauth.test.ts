@@ -15,7 +15,7 @@ test("selected working directory owns project configuration and relocates defaul
     const stale: ContextFabricConfig = { project: { id: "relocated", name: "Relocated", rootPath: priorRoot }, dataDir: path.join(priorRoot, ".context-fabric", "data"), workerConcurrency: 2, pluginConfig: {} };
     const configPath = path.join(selectedRoot, ".context-fabric", "config.json"); await mkdir(path.dirname(configPath), { recursive: true }); await writeFile(configPath, JSON.stringify(stale));
     const loaded = await loadConfig(selectedRoot); assert.equal(loaded.project.rootPath, path.resolve(selectedRoot)); assert.equal(loaded.dataDir, path.join(path.resolve(selectedRoot), ".context-fabric", "data"));
-    const persisted = JSON.parse(await readFile(configPath, "utf8")) as ContextFabricConfig; assert.equal(persisted.project.rootPath, path.resolve(selectedRoot)); assert.equal(persisted.resourcePolicy?.indexingWorkerMemoryMb, 512);
+    const persisted = JSON.parse(await readFile(configPath, "utf8")) as ContextFabricConfig; assert.equal(persisted.project.rootPath, path.resolve(selectedRoot)); assert.equal(persisted.resourcePolicy?.indexingWorkerMemoryMb, 4_096);
   } finally { await cleanup(priorRoot); await cleanup(selectedRoot); }
 });
 

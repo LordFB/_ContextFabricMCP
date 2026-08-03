@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { spawn } from "node:child_process";
 import type { ContextFabricConfig } from "../core/config.js";
 import { stableId } from "../core/ids.js";
@@ -14,6 +14,8 @@ import { McpServer } from "../mcp/server.js";
 import { DesktopMcpHost } from "../apps/desktop/mcp-host.js";
 import { ProjectIntelligencePlugin } from "../plugins/project-intelligence.js";
 import { TypeScriptResolverPlugin } from "../plugins/typescript-resolver.js";
+import { JavaScriptResolverPlugin } from "../plugins/javascript-resolver.js";
+import { PhpLanguagePlugin } from "../plugins/php-language.js";
 import { StructuredSourceExtractorPlugin } from "../plugins/structured-sources.js";
 import { ConfluenceSourceProvider } from "../sources/confluence.js";
 import { GraphqlSourceProvider, HttpDocumentProvider, OpenApiSourceProvider, type FetchLike } from "../sources/http.js";
@@ -36,6 +38,7 @@ import { syncDependencySources } from "../plugins/dependency-sources.js";
 import { IndexingCoordinator } from "../core/indexing.js";
 import { invalidateArtifactKnowledge } from "../core/invalidation.js";
 import { BackgroundIndexingClient } from "../core/background-indexing.js";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 
 async function fixture(): Promise<{ dir: string; config: ContextFabricConfig }> {
   const dir = await mkdtemp(path.join(process.cwd(), ".test-context-fabric-"));
@@ -71,7 +74,7 @@ test("synthetic plugin proposes knowledge that core persists across restart", as
 
     const second = new ContextFabricRuntime(config);
     assert.equal((await second.knowledge.search({ text: "Foundation" })).items.filter(item => item.kind === "core:documentation").length, 1);
-    assert.equal(Number(second.database.raw.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get()?.count), 14);
+    assert.equal(Number(second.database.raw.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get()?.count), 15);
     second.close();
   } finally { await cleanup(dir); }
 });
@@ -88,7 +91,15 @@ test("filesystem and TypeScript indexing is incremental, searchable, and source-
   await mkdir(path.join(dir, "src"), { recursive: true });
   await writeFile(path.join(dir, ".gitignore"), "ignored.ts\n");
   await writeFile(path.join(dir, "ignored.ts"), "export const ShouldNotExist = 1;");
-  for (const generated of ["node_modules", ".next", ".cache", "__pycache__", "coverage", "target", "release", ".electron-package-cache"]) {
+  await mkdir(path.join(dir, ".claude"), { recursive: true });
+  await writeFile(path.join(dir, ".claude", "scheduled_tasks.lock"), "AgentRuntimeLockShouldNotExist");
+  await writeFile(path.join(dir, ".env"), "DotEnvSecretShouldNotExist=true");
+  await writeFile(path.join(dir, ".env.example"), "DotEnvTemplateShouldNotExist=true");
+  await mkdir(path.join(dir, ".agents", "skills"), { recursive: true });
+  await writeFile(path.join(dir, ".agents", "skills", "private-agent.ts"), "export const AgentWorkspaceShouldNotExist = 1;");
+  await writeFile(path.join(dir, "worker-state.lock"), "TransientLockShouldNotExist");
+  await writeFile(path.join(dir, "yarn.lock"), "DependencyLockShouldRemainDiscoverable");
+  for (const generated of ["node_modules", ".next", ".cache", "__pycache__", "coverage", "target", "release", ".electron-package-cache", "vendor", ".phpunit.cache", "storage/framework/cache", "storage/framework/views", "bootstrap/cache", "var/cache"]) {
     await mkdir(path.join(dir, generated), { recursive: true }); await writeFile(path.join(dir, generated, "generated.ts"), `export const GeneratedInside${generated.replace(/\W/g, "")} = true;`);
   }
   await writeFile(path.join(dir, "src", "renderer.bundle.js"), "function BundledShouldNotBeResolved(){return BundledShouldNotBeResolved()}\n");
@@ -104,6 +115,14 @@ test("filesystem and TypeScript indexing is incremental, searchable, and source-
     assert.ok(first.indexed >= 3);
     assert.equal((await runtime.knowledge.search({ text: "greet" })).items[0]?.name, "greet");
     assert.equal((await runtime.knowledge.search({ text: "ShouldNotExist" })).items.length, 0);
+    assert.equal((await runtime.knowledge.search({ text: "AgentRuntimeLockShouldNotExist" })).items.length, 0);
+    assert.equal((await runtime.knowledge.search({ text: "DotEnvSecretShouldNotExist" })).items.length, 0);
+    assert.equal((await runtime.knowledge.search({ text: "DotEnvTemplateShouldNotExist" })).items.length, 0);
+    assert.equal((await runtime.knowledge.search({ text: "AgentWorkspaceShouldNotExist" })).items.length, 0);
+    assert.equal((await runtime.knowledge.search({ text: "TransientLockShouldNotExist" })).items.length, 0);
+    assert.equal(await indexer.indexFile(path.join(dir, ".claude", "scheduled_tasks.lock")), false, "manual reindex must not bypass hard exclusions");
+    assert.equal(await indexer.indexFile(path.join(dir, ".env")), false, "manual reindex must not include dotfiles");
+    assert.ok(runtime.database.raw.prepare("SELECT 1 FROM file_index_state WHERE absolute_path=?").get(path.join(dir, "yarn.lock")), "dependency lockfiles must remain discoverable");
     assert.equal((await runtime.knowledge.search({ text: "GeneratedInside" })).items.length, 0);
     assert.equal((await runtime.knowledge.search({ text: "BundledShouldNotBeResolved" })).items.length, 0);
     assert.equal((await runtime.knowledge.search({ text: "PROPRIETARY_WIDGET_PROTOCOL" })).items[0]?.kind, "core:text");
@@ -118,8 +137,14 @@ test("filesystem and TypeScript indexing is incremental, searchable, and source-
     assert.ok(pack.evidence[0]?.content?.includes("function greet"));
     assert.ok(pack.estimatedTokens <= 2_100);
     assert.ok(performance.now() - contextStarted < 3_000, "context assembly exceeded NFR-004");
+    const indexedBeforeFastPath = String(runtime.database.raw.prepare("SELECT indexed_at FROM file_index_state WHERE absolute_path=?").get(sourcePath)?.indexed_at);
+    await new Promise(resolve => setTimeout(resolve, 5));
     const second = await indexer.sync();
     assert.equal(second.indexed, 0);
+    assert.equal(String(runtime.database.raw.prepare("SELECT indexed_at FROM file_index_state WHERE absolute_path=?").get(sourcePath)?.indexed_at), indexedBeforeFastPath, "metadata fast path should not reread and recommit unchanged content");
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(await indexer.indexFile(sourcePath, true), false);
+    assert.notEqual(String(runtime.database.raw.prepare("SELECT indexed_at FROM file_index_state WHERE absolute_path=?").get(sourcePath)?.indexed_at), indexedBeforeFastPath, "watch-triggered indexing must force a content fingerprint");
     await writeFile(sourcePath, "export function welcome(name: string) { return name; }\n");
     const changeStarted = performance.now();
     assert.equal(await indexer.indexFile(sourcePath), true);
@@ -221,14 +246,19 @@ test("MCP HTTP transport serves JSON-RPC requests", async () => {
   const { dir, config } = await fixture();
   const runtime = new ContextFabricRuntime(config);
   const server = new McpServer(runtime.knowledge).listenHttp(0);
+  let client: Client | undefined;
   try {
     await once(server, "listening");
     const address = server.address(); assert.ok(address && typeof address !== "string");
-    const response = await fetch(`http://127.0.0.1:${address.port}/mcp`, { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "initialize", params: {} }) });
-    assert.equal(response.status, 200);
-    assert.equal((await response.json() as { result: { serverInfo: { name: string } } }).result.serverInfo.name, "context-fabric");
+    const endpoint = new URL(`http://127.0.0.1:${address.port}/mcp`);
+    client = new Client({ name: "context-fabric-test", version: "1.0.0" });
+    await client.connect(new StreamableHTTPClientTransport(endpoint));
+    const listed = await client.listTools();
+    assert.deepEqual(new Set(listed.tools.map(tool => tool.name)), new Set(["search", "inspect", "source", "context", "architecture", "trace"]));
+    const called = await client.callTool({ name: "search", arguments: { query: "nothing" } });
+    assert.ok(Array.isArray(called.content));
   } finally {
+    await client?.close();
     await new Promise<void>(resolve => server.close(() => resolve()));
     runtime.close(); await cleanup(dir);
   }
@@ -237,14 +267,17 @@ test("MCP HTTP transport serves JSON-RPC requests", async () => {
 test("desktop MCP host follows the app lifecycle on a loopback endpoint", async () => {
   const { dir, config } = await fixture();
   const runtime = new ContextFabricRuntime(config), host = new DesktopMcpHost();
+  let client: Client | undefined;
   try {
     const status = await host.start(runtime.knowledge, 0);
     assert.equal(status.status, "ready"); assert.match(status.url ?? "", /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
     const health = await fetch(status.healthUrl!); assert.equal(health.status, 200); assert.deepEqual(await health.json(), { status: "ready" });
-    const response = await fetch(status.url!, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/list" }) });
-    assert.equal(response.status, 200); assert.match(await response.text(), /search/);
+    client = new Client({ name: "context-fabric-desktop-test", version: "1.0.0" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(status.url!)));
+    assert.ok((await client.listTools()).tools.some(tool => tool.name === "search"));
+    await client.close(); client = undefined;
     await host.stop(); assert.equal(host.status().status, "stopped");
-  } finally { await host.stop(); runtime.close(); await cleanup(dir); }
+  } finally { await client?.close(); await host.stop(); runtime.close(); await cleanup(dir); }
 });
 
 test("Milestone 3 source lifecycle preserves freshness, cache, deletion, and failure isolation", async () => {
@@ -351,6 +384,34 @@ async def customer_handler(customer: dict) -> bool:
   } finally { indexer.close(); runtime.close(); await cleanup(dir); }
 });
 
+test("JavaScript and PHP resolvers retain language-specific symbols and local edges", async () => {
+  const { dir, config } = await fixture(); await mkdir(path.join(dir, "js"), { recursive: true }); await mkdir(path.join(dir, "php"), { recursive: true });
+  await writeFile(path.join(dir, "js", "helper.js"), "export function helper() { return 42; }\n");
+  await writeFile(path.join(dir, "js", "main.cjs"), "const helperModule = require('./helper');\nfunction run() { return helperModule.helper(); }\nmodule.exports = run;\n");
+  await writeFile(path.join(dir, "php", "Repository.php"), `<?php
+namespace App;
+class Repository {
+  public function save(array $record): bool { return true; }
+}
+`);
+  await writeFile(path.join(dir, "php", "service.php"), `<?php
+namespace App;
+require_once __DIR__ . '/Repository.php';
+function saveCustomer(array $customer): bool { return true; }
+function handle(array $customer): bool { return saveCustomer($customer); }
+`);
+  const runtime = new ContextFabricRuntime(config), indexer = new FilesystemIndexer(runtime, dir, new JsonLogger(() => undefined));
+  try {
+    await indexer.sync(); await runtime.plugins.run(new JavaScriptResolverPlugin()); await runtime.plugins.run(new PhpLanguagePlugin());
+    const jsLanguage = runtime.database.raw.prepare("SELECT attributes_json FROM entities WHERE name='run' AND kind='core:function'").get(); assert.equal((JSON.parse(String(jsLanguage?.attributes_json)) as { language: string }).language, "javascript");
+    const relationships = (await runtime.knowledge.architecture()).relationships;
+    assert.ok(relationships.some(item => item.type === "context.javascript:resolves-import-to"), "CommonJS local import must resolve across files");
+    for (const name of ["Repository", "save", "saveCustomer", "handle"]) assert.ok((await runtime.knowledge.search({ text: name, limit: 20 })).items.some(item => item.name === name), `missing PHP symbol ${name}`);
+    assert.ok(relationships.some(item => item.type === "context.php:resolves-include-to"), "PHP static include must resolve to its file");
+    assert.ok(relationships.some(item => item.type === "core:may-call"), "PHP unique local call must retain an inferred edge");
+  } finally { indexer.close(); runtime.close(); await cleanup(dir); }
+});
+
 test("configured dependency roots stay bounded and local embeddings remain optional projections", async () => {
   const { dir, config } = await fixture(), vendor = path.join(dir, "vendor", "explicit-package"); await mkdir(vendor, { recursive: true }); await writeFile(path.join(dir, ".gitignore"), "vendor/\n"); await mkdir(path.join(dir, "src"), { recursive: true }); await writeFile(path.join(dir, "src", "main.ts"), "export const projectSymbol = true;\n");
   for (const [name, symbol] of [["a.ts", "dependencyAlpha"], ["b.ts", "dependencyBeta"], ["c.ts", "dependencyGamma"]] as const) await writeFile(path.join(vendor, name), `export function ${symbol}() { return true; }\n`);
@@ -369,7 +430,7 @@ test("shared indexing coordinator exposes operations and supports source and reb
   const { dir, config } = await fixture(), sourceDir = path.join(dir, "src"); await mkdir(sourceDir, { recursive: true }); await writeFile(path.join(sourceDir, "customer.ts"), "export class CustomerDeletionService { remove() { return true; } }\n");
   const runtime = new ContextFabricRuntime(config), coordinator = new IndexingCoordinator(runtime, dir, new JsonLogger(() => undefined));
   try {
-    const first = await coordinator.sync(); assert.ok(first.indexed >= 1); const source = (await runtime.knowledge.sources()).find(item => item.kind === "filesystem"); assert.ok(source);
+    const first = await coordinator.sync(); assert.ok(first.indexed >= 1); const completedDerivations = Number(runtime.database.raw.prepare("SELECT COUNT(*) count FROM plugin_runs WHERE status='completed'").get()?.count); const noChangeStarted = performance.now(), noChange = await coordinator.sync(); assert.equal(noChange.indexed, 0); assert.ok(performance.now() - noChangeStarted < 2_000, "a no-change refresh should not traverse extraction and resolution layers"); assert.equal(Number(runtime.database.raw.prepare("SELECT COUNT(*) count FROM plugin_runs WHERE status='completed'").get()?.count), completedDerivations, "a no-change refresh must reuse current extraction and resolution layers"); const source = (await runtime.knowledge.sources()).find(item => item.kind === "filesystem"); assert.ok(source);
     const entity = (await runtime.knowledge.search({ text: "CustomerDeletionService" })).items.find(item => item.kind === "core:class"); assert.ok(entity); await runtime.knowledge.annotate({ entityId: entity.id }, "architecture-role", "service", "acceptance-test");
     const artifactId = String(runtime.database.raw.prepare("SELECT id FROM artifacts WHERE name='src/customer.ts'").get()?.id); await coordinator.reindexArtifact(artifactId); await coordinator.setSourceEnabled(source.id, false); assert.equal((await runtime.knowledge.sources()).find(item => item.id === source.id)?.status, "disabled"); assert.equal(config.projectSource?.enabled, false);
     await coordinator.setSourceEnabled(source.id, true); await coordinator.reindexSource(source.id); const rebuilt = await coordinator.rebuild(); assert.ok(rebuilt.indexed >= 1); assert.equal(Number(runtime.database.raw.prepare("SELECT COUNT(*) AS count FROM annotations").get()?.count), 1, "human corrections survive a complete rebuild");
@@ -634,15 +695,15 @@ test("Milestone 10 hardens scale, cleanup, workers, migrations, and concurrent h
     await assert.rejects(() => runtime.workers.run("crash", null), /fixture worker crash|Worker exited/); assert.equal(await runtime.workers.run<number[], number>("sum", [10, 20]), 30, "worker pool must recover after an isolated crash");
     const incompatible: Plugin = { manifest: { id: "context.incompatible", name: "Incompatible", version: "1", apiVersion: "2", roles: ["extractor"], entrypoint: "fixture" } }; await assert.rejects(() => runtime.plugins.run(incompatible), /Unsupported plugin API version/);
     server = new McpServer(runtime.knowledge).listenHttp(0); await once(server, "listening"); const address = server.address(); assert.ok(address && typeof address !== "string");
-    const responses = await Promise.all(Array.from({ length: 32 }, (_, index) => fetch(`http://127.0.0.1:${address.port}/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: index, method: "tools/call", params: { name: "search", arguments: { query: `largeSymbol${index}` } } }) }))); assert.ok(responses.every(response => response.status === 200));
-    await runtime.blobs.put(new TextEncoder().encode("orphan blob"), "text/plain"); await rm(path.join(sourceDir, "large-249.ts")); await indexer.sync(); const cleanupResult = await runtime.maintenance.compact(); assert.ok(cleanupResult.deletedArtifacts >= 1); assert.ok(cleanupResult.removedBlobs >= 1); assert.equal(runtime.maintenance.integrity().ok, true); const diagnostics = runtime.maintenance.diagnostics(); assert.equal(diagnostics.journalMode, "wal"); assert.equal(diagnostics.schemaVersion, 14);
+    const responses = await Promise.all(Array.from({ length: 32 }, (_, index) => fetch(`http://127.0.0.1:${address.port}/mcp`, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: index, method: "tools/call", params: { name: "search", arguments: { query: `largeSymbol${index}` } } }) }))); assert.ok(responses.every(response => response.status === 200));
+    await runtime.blobs.put(new TextEncoder().encode("orphan blob"), "text/plain"); await rm(path.join(sourceDir, "large-249.ts")); await indexer.sync(); const cleanupResult = await runtime.maintenance.compact(); assert.ok(cleanupResult.deletedArtifacts >= 1); assert.ok(cleanupResult.removedBlobs >= 1); assert.equal(runtime.maintenance.integrity().ok, true); const diagnostics = runtime.maintenance.diagnostics(); assert.equal(diagnostics.journalMode, "wal"); assert.equal(diagnostics.schemaVersion, 15);
   } finally { if (server) await new Promise<void>(resolve => server!.close(() => resolve())); indexer.close(); runtime.close(); await cleanup(dir); }
 
-  const corrupt = await fixture(); await mkdir(path.dirname(path.join(corrupt.config.dataDir, "knowledge.sqlite")), { recursive: true }); await writeFile(path.join(corrupt.config.dataDir, "knowledge.sqlite"), "this is not sqlite"); const recovered = new ContextFabricRuntime(corrupt.config); try { assert.ok(recovered.database.recoveredFrom); assert.equal(recovered.maintenance.integrity().ok, true); assert.equal(Number(recovered.database.raw.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()?.version), 14); } finally { recovered.close(); await cleanup(corrupt.dir); }
+  const corrupt = await fixture(); await mkdir(path.dirname(path.join(corrupt.config.dataDir, "knowledge.sqlite")), { recursive: true }); await writeFile(path.join(corrupt.config.dataDir, "knowledge.sqlite"), "this is not sqlite"); const recovered = new ContextFabricRuntime(corrupt.config); try { assert.ok(recovered.database.recoveredFrom); assert.equal(recovered.maintenance.integrity().ok, true); assert.equal(Number(recovered.database.raw.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()?.version), 15); } finally { recovered.close(); await cleanup(corrupt.dir); }
 });
 
 test("acceptance audit preserves unknown text, signals stale evidence, and exposes entity resources", async () => {
-  const { dir, config } = await fixture(), unknown = path.join(dir, "vendor", "feature.proprietary"); await mkdir(path.dirname(unknown), { recursive: true }); await writeFile(unknown, "ProprietaryCancellationSwitch enabled for customer deletion\n");
+  const { dir, config } = await fixture(), unknown = path.join(dir, "legacy", "feature.proprietary"); await mkdir(path.dirname(unknown), { recursive: true }); await writeFile(unknown, "ProprietaryCancellationSwitch enabled for customer deletion\n");
   class StaleProvider implements SourceProvider<{ staleAfterMs: number }> { readonly manifest = { id: "context.stale-fixture", name: "Stale Fixture", version: "1", apiVersion: "1", roles: ["source-provider"] as ["source-provider"], entrypoint: "fixture" }; readonly sourceKind = "documentation"; async *discover(): AsyncIterable<ArtifactDescriptor> { yield { uri: "docs://stale/customer", artifactType: "http:document", name: "Stale Customer Contract", mediaType: "text/plain", revision: "rev-7" }; } async fetch(descriptor: ArtifactDescriptor): Promise<FetchedArtifact> { return { descriptor, content: { type: "text", text: "Customer deletion contract and cancellation dependencies" }, observedAt: "2026-07-01T00:00:00Z" }; } }
   const runtime = new ContextFabricRuntime(config), indexer = new FilesystemIndexer(runtime, dir, new JsonLogger(() => undefined));
   try {
@@ -691,6 +752,24 @@ test("background worker executes outside the main event loop", async () => {
     const runtime = new ContextFabricRuntime(config);
     assert.equal(await runtime.workers.run<number[], number>("sum", [1, 2, 3, 4]), 10);
     runtime.close();
+  } finally { await cleanup(dir); }
+});
+
+test("background indexing detects crashes, restarts with a bound, and reports exhaustion", async () => {
+  const { dir, config } = await fixture(), result = { operationId: "recovered", discovered: 1, indexed: 1, unchanged: 0, deleted: 0, diagnostics: [], dependencySources: 0, configuredSources: 0, embeddings: 0 };
+  class FixtureIndexWorker extends EventEmitter {
+    constructor(private readonly failure: "crash" | "budget" | undefined) { super(); setImmediate(() => { if (this.failure === "crash") this.emit("exit", 13); else if (this.failure === "budget") { this.emit("message", { ok: false, error: "Memory budget reached before completing enrichment:architecture: 1400/1600 MiB. Progress is durable; refresh again to resume." }); this.emit("exit", 0); } else { this.emit("message", { ok: true, result }); this.emit("exit", 0); } }); }
+    async terminate(): Promise<number> { return 0; }
+  }
+  try {
+    let starts = 0; const activities: Array<{ stage: string; action: string; label: string; detail?: string }> = [];
+    let forwardedMemory = 0; const recovered = new BackgroundIndexingClient(config, config.project.rootPath, activity => activities.push(activity), { maxRestarts: 2, restartBaseDelayMs: 0, workerFactory: (_action, _id, maxMemoryMb) => { forwardedMemory = maxMemoryMb; return new FixtureIndexWorker(++starts === 1 ? "crash" : undefined); } });
+    assert.equal((await recovered.sync()).operationId, "recovered"); assert.equal(starts, 2); assert.equal(forwardedMemory, 4_096); assert.ok(activities.some(activity => activity.action === "checking" && activity.label === "Restarting sync worker" && activity.detail?.includes("1/2"))); assert.equal(activities.filter(activity => activity.action === "failed").length, 0);
+    let checkpointStarts = 0; const checkpointed = new BackgroundIndexingClient(config, config.project.rootPath, undefined, { maxRestarts: 2, restartBaseDelayMs: 0, workerFactory: () => new FixtureIndexWorker(++checkpointStarts === 1 ? "budget" : undefined) });
+    assert.equal((await checkpointed.sync()).operationId, "recovered"); assert.equal(checkpointStarts, 2, "durable memory checkpoints should resume automatically in a fresh worker");
+    let failures = 0; const exhaustedActivities: Array<{ action: string; detail?: string }> = [];
+    const exhausted = new BackgroundIndexingClient(config, config.project.rootPath, activity => exhaustedActivities.push(activity), { maxRestarts: 2, restartBaseDelayMs: 0, workerFactory: () => { failures++; return new FixtureIndexWorker("crash"); } });
+    await assert.rejects(() => exhausted.sync(), /exited 13 without a result/); assert.equal(failures, 3); assert.equal(exhaustedActivities.filter(activity => activity.action === "failed").length, 1); assert.match(exhaustedActivities.find(activity => activity.action === "failed")?.detail ?? "", /restart limit reached/);
   } finally { await cleanup(dir); }
 });
 

@@ -171,7 +171,9 @@ export class SqliteKnowledgeApi implements KnowledgeApi {
     const traces = this.db.raw.prepare(`SELECT trace_id, name, SUM(sample_count) AS sample_count, MIN(first_seen_at) AS first_seen_at, MAX(last_seen_at) AS last_seen_at,
       COUNT(*) AS edge_count, MIN(source_entity_id) AS start_entity_id, MIN(target_entity_id) AS target_entity_id, representative_artifact_id FROM runtime_aggregates GROUP BY trace_id ORDER BY last_seen_at DESC LIMIT 1000`).all().map(row => ({ ...row }));
     const relationships = this.db.raw.prepare(`SELECT r.id, r.type, r.source_entity_id, r.target_entity_id, r.status, r.confidence, r.evidence_json, r.attributes_json,
-      COALESCE(SUM(a.sample_count),0) AS retained_sample_count FROM relationships r LEFT JOIN runtime_aggregates a ON a.source_entity_id=r.source_entity_id AND a.target_entity_id=r.target_entity_id AND a.relationship_type=r.type
+      s.name AS source_name, t.name AS target_name, COALESCE(SUM(a.sample_count),0) AS retained_sample_count FROM relationships r
+      LEFT JOIN runtime_aggregates a ON a.source_entity_id=r.source_entity_id AND a.target_entity_id=r.target_entity_id AND a.relationship_type=r.type
+      LEFT JOIN entities s ON s.id=r.source_entity_id LEFT JOIN entities t ON t.id=r.target_entity_id
       WHERE r.type IN ('core:may-call','core:observed-call','core:reads','core:writes','core:publishes','core:consumes') GROUP BY r.id ORDER BY r.type LIMIT 5000`).all()
       .map(row => ({ ...row, evidence: JSON.parse(String(row.evidence_json)), attributes: JSON.parse(String(row.attributes_json)) }));
     const observations = this.db.raw.prepare("SELECT id, type, subject_json, predicate, object_json, evidence_json, confidence, metadata_json, created_at FROM observations WHERE type LIKE 'context.runtime:%' ORDER BY created_at DESC LIMIT 5000").all()

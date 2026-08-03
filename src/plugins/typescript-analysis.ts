@@ -1,7 +1,7 @@
 import ts from "typescript";
 
 export interface SymbolFact { name: string; kind: string; container?: string; line: number; column: number; exported: boolean }
-export interface ImportFact { specifier: string; names: string[]; line: number; column: number }
+export interface ImportFact { specifier: string; names: string[]; line: number; column: number; syntax?: "esm" | "commonjs" | "dynamic" }
 export interface ReferenceFact { symbol: string; line: number; column: number; kind: string }
 export interface TypeScriptFacts { symbols: SymbolFact[]; imports: ImportFact[]; references: ReferenceFact[] }
 
@@ -30,7 +30,10 @@ export function analyzeTypeScript(fileName: string, content: string): TypeScript
       const clause = node.importClause;
       if (clause?.name) names.push(clause.name.text);
       if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) names.push(...clause.namedBindings.elements.map(x => x.name.text));
-      imports.push({ specifier: node.moduleSpecifier.text, names, ...location(node.moduleSpecifier) });
+      imports.push({ specifier: node.moduleSpecifier.text, names, ...location(node.moduleSpecifier), syntax: "esm" });
+    }
+    if (ts.isCallExpression(node) && node.arguments.length === 1 && ts.isStringLiteral(node.arguments[0]!) && (ts.isIdentifier(node.expression) && node.expression.text === "require" || node.expression.kind === ts.SyntaxKind.ImportKeyword)) {
+      const argument = node.arguments[0]!; imports.push({ specifier: argument.text, names: [], ...location(argument), syntax: ts.isIdentifier(node.expression) ? "commonjs" : "dynamic" });
     }
     if (ts.isIdentifier(node)) references.push({ symbol: node.text, ...location(node), kind: "identifier" });
     ts.forEachChild(node, visit);

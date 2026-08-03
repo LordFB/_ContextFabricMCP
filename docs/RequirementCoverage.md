@@ -16,7 +16,7 @@ platform evidence.
 | FR-004 | Verified | Dashboard/core enable, disable, refresh, remove (`core/indexing.ts`, desktop Sources view). |
 | FR-005 | Verified | Status, attempts, successes, counts, errors, stale state through `KnowledgeApi.sources`. |
 | FR-010 | Verified | Recursive bounded traversal in `FilesystemIndexer`. |
-| FR-011 | Verified | defaults, `.gitignore`, configured ignores, negation handling. |
+| FR-011 | Verified | Defaults, `.gitignore`, configured ignores, negation handling, and hard exclusions for dotfiles plus agent workspace/runtime-lock state. |
 | FR-012 | Verified | SHA-256 file/content fingerprints. |
 | FR-013 | Verified | Recursive watcher and single-file update test. |
 | FR-014 | Verified | SHA-256 blob store and artifact snapshots. |
@@ -147,7 +147,7 @@ platform evidence.
 | NFR-E02 | Verified | Parser workers plus full indexing/enrichment worker orchestration. |
 | NFR-E03 | Verified | Sandboxed/context-isolated `.cjs` bridge; GUI assertion smoke. |
 | NFR-E04 | Verified | Worker errors are isolated/terminated and persisted as failed operations. |
-| NFR-E05 | Verified | Headless watch/MCP services run independently of dashboard interaction. |
+| NFR-E05 | Verified | Headless watch/MCP services run independently of dashboard interaction; closing the desktop dashboard hides it to the system tray while indexing and MCP continue. |
 | NFR-E06 | Verified | Same runtime/coordinator/Knowledge API power desktop and headless modes. |
 | NFR-001 | Verified | Watcher/single-file acceptance test. |
 | NFR-002 | Verified | p95 gate in tests and full-scale benchmark. |

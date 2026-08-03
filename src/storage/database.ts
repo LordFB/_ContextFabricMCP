@@ -14,7 +14,7 @@ export class KnowledgeDatabase {
       const quarantine = `${filePath}.corrupt-${new Date().toISOString().replace(/[:.]/g, "-")}`; renameSync(filePath, quarantine); this.recoveredFrom = quarantine; opened = this.open(filePath); }
     this.raw = opened;
   }
-  private open(filePath: string): DatabaseSync { const db = new DatabaseSync(filePath); try { db.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 5000;"); const check = String(db.prepare("PRAGMA quick_check").get()?.quick_check ?? "ok"); if (check !== "ok") throw new Error(`SQLite database disk image is malformed: ${check}`); migrate(db); return db; } catch (error) { db.close(); throw error; } }
+  private open(filePath: string): DatabaseSync { const db = new DatabaseSync(filePath); try { db.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 30000;"); const check = String(db.prepare("PRAGMA quick_check").get()?.quick_check ?? "ok"); if (check !== "ok") throw new Error(`SQLite database disk image is malformed: ${check}`); migrate(db); return db; } catch (error) { db.close(); throw error; } }
   transaction<T>(work: () => T): T {
     this.raw.exec("BEGIN IMMEDIATE");
     try { const result = work(); this.raw.exec("COMMIT"); return result; }

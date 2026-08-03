@@ -1,10 +1,17 @@
 export {};
 declare global {
   interface Window { contextFabric: {
-    project(): Promise<{ id: string; name: string; rootPath: string; dataDir: string }>;
+    windowControls: {
+      minimize(): Promise<void>;
+      toggleMaximize(): Promise<boolean>;
+      close(): Promise<void>;
+      isMaximized(): Promise<boolean>;
+      onMaximizedChanged(callback: (maximized: boolean) => void): () => void;
+    };
+    project(): Promise<{ id: string; name: string; rootPath: string; dataDir: string; workerConcurrency: number; maxWorkerConcurrency: number }>;
     mcpStatus(): Promise<{ status: "starting" | "ready" | "failed" | "stopped"; host: string; port?: number; url?: string; healthUrl?: string; error?: string }>;
-    chooseWorkingDirectory(): Promise<{ id: string; name: string; rootPath: string; dataDir: string }>;
-    chooseDataDirectory(): Promise<{ id: string; name: string; rootPath: string; dataDir: string }>;
+    chooseWorkingDirectory(): Promise<{ id: string; name: string; rootPath: string; dataDir: string; workerConcurrency: number; maxWorkerConcurrency: number }>;
+    chooseDataDirectory(): Promise<{ id: string; name: string; rootPath: string; dataDir: string; workerConcurrency: number; maxWorkerConcurrency: number }>;
     health(): Promise<{ status: string; entities: number }>;
     search(query: string): Promise<{ items: Array<{ id: string; kind: string; name: string }> }>;
     sync(): Promise<{ discovered: number; indexed: number; unchanged: number; deleted: number }>;
@@ -24,6 +31,7 @@ declare global {
     live(): Promise<Record<string, unknown>>;
     liveGraphPage(before?: { updatedAt: string; id: string }): Promise<Record<string, unknown>>;
     setResourceProfile(profile: "shadow" | "performance"): Promise<{ profile: "shadow" | "performance" }>;
+    setWorkerConcurrency(value: number): Promise<{ id: string; name: string; rootPath: string; dataDir: string; workerConcurrency: number; maxWorkerConcurrency: number }>;
     clearAllData(): Promise<{ reset: true }>;
     onActivity(callback: (activity: Record<string, unknown>) => void): () => void;
     providers(): Promise<Array<Record<string, unknown>>>;

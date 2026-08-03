@@ -2,11 +2,13 @@
 
 Context Fabric is a local compiler for software-system context. Milestones 0 through 10 are implemented and audited against all 175 SRS requirement IDs. See [Implementation Status](docs/ImplementationStatus.md) for measured gates and [Requirement Coverage](docs/RequirementCoverage.md) for the complete traceability matrix.
 
-Implemented layers include compiler-resolved TypeScript/JavaScript and syntax-aware Python intelligence; workspace/framework detection; bounded dependency source roots; HTTP, Confluence, OpenAPI, GraphQL, SQLite, PostgreSQL, external MCP, Figma, and Storybook sources; cross-layer domain concepts with human correction; and design-system intelligence with screenshot evidence.
+Implemented layers include compiler-resolved TypeScript, explicit project-wide JavaScript ESM/CommonJS resolution, syntax-aware Python intelligence, and deterministic PHP symbol/include/call resolution; workspace/framework detection; bounded dependency source roots; HTTP, Confluence, OpenAPI, GraphQL, SQLite, PostgreSQL, external MCP, Figma, and Storybook sources; cross-layer domain concepts with human correction; and design-system intelligence with screenshot evidence.
+
+Project discovery excludes generated dependency and cache trees by default, including JavaScript package/build caches and PHP Composer `vendor`, PHPUnit cache, Laravel compiled/cache directories, and Symfony `var/cache`. A separately configured dependency source can still deliberately index a bounded package root. The universal 50 MiB ceiling keeps oversized files metadata-only.
 
 Runtime intelligence ingests OpenTelemetry, HAR, Playwright JSON traces, application and SQL logs, and Istanbul coverage. It keeps static `may-call` edges separate from observed execution, retains bounded aggregate traces, and exposes generic graph tracing through the shared Knowledge API and MCP.
 
-The Context Engine combines indexed exact/prefix, full-text, graph, concept, and optional local-semantic channels under compact/standard/deep budgets. Evidence strength, confidence, and freshness affect ranking. Optional reasoning providers are disabled by default and persist only grounded proposals with provider/model/task provenance. Production hardening adds WAL, integrity recovery, compaction, bounded background workers, compatibility checks, source/rebuild controls, pipeline metrics, and a 2.25-million-record qualification benchmark.
+The Context Engine combines indexed exact/prefix, full-text, graph, concept, and optional local-semantic channels under compact/standard/deep budgets. Evidence strength, confidence, and freshness affect ranking. Optional reasoning providers are disabled by default and persist only grounded proposals with provider/model/task provenance. Production hardening adds WAL, integrity recovery, compaction, bounded background workers with crash detection and capped exponential-backoff restarts, compatibility checks, source/rebuild controls, pipeline metrics, and a 2.25-million-record qualification benchmark.
 
 ## Run
 
@@ -28,7 +30,13 @@ npm run package:matrix
 
 The headless runtime, background indexing worker, desktop renderer, and MCP adapters consume the same core services. Plugins receive a validated `KnowledgeEmitter`; they never receive database write access.
 
-The Electron application automatically runs a read-only MCP HTTP server for the active project. It binds only to loopback, normally at `http://127.0.0.1:7341/mcp`; the exact endpoint is shown in Settings. Switching projects restarts it against the newly active Knowledge API, and quitting the app stops it.
+The Electron application automatically runs a read-only MCP Streamable HTTP server for the active project. It binds only to loopback, normally at `http://127.0.0.1:7341/mcp`; the exact endpoint is shown in Settings. In MCP Inspector, select `streamable-http` and enter that endpoint. Switching projects restarts it against the newly active Knowledge API, and quitting the app stops it.
+
+The desktop also stays available from the system tray. Closing the dashboard hides it while indexing and MCP continue; hovering the tray icon shows current indexing activity, and its menu can open the dashboard, start an indexing run, restart the application, or close it completely.
+
+Project discovery hard-excludes dotfiles, agent workspace directories (`.claude`, `.agents`, `.codex`, `.cursor`, and equivalent tool state), and transient `*.lock` files. Recognized dependency locks such as `yarn.lock`, `Cargo.lock`, and `composer.lock` remain part of the project corpus.
+
+Incremental fingerprinting retains SHA-256 content identities but uses persisted size/index time as a no-read fast path for files that have not changed. Up to 16 bounded read/hash lanes operate concurrently, scaled down against the indexing memory policy and maximum file size. Filesystem watch events force a content hash, and fingerprint activity ends before parsing/extraction begins.
 
 On first launch, the desktop asks for a project working directory before it
 creates configuration or index data. Settings remembers and can change that
@@ -41,7 +49,7 @@ The **Storage location** control can move the SQLite index and blob store to a
 different drive; Context Fabric uses a dedicated per-project subdirectory and
 migrates existing data before reopening the project.
 
-The desktop **Live** view streams bounded, real indexing lifecycle events and a
+The desktop **Live** view streams bounded, real indexing lifecycle events, including an in-place files-scanned count during project discovery, and a
 clickable recent-connection graph without polling or simulated activity. Its
 bundled GPU engine can render million-scale graphs, while Context Fabric keeps
 the richer labeled interactive working set to 100,000 nodes and 200,000 edges;

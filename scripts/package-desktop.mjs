@@ -6,14 +6,17 @@ import { packager } from "@electron/packager";
 import { listPackage } from "@electron/asar";
 import { App as MacApp } from "../node_modules/@electron/packager/dist/mac.js";
 
-const root = process.cwd(), output = path.join(root, "release"), requested = process.argv.includes("--matrix")
+const root = process.cwd(), outputArgument = process.argv.find(argument => argument.startsWith("--out="))?.slice(6), output = path.resolve(root, outputArgument || "release"), requested = process.argv.includes("--matrix")
   ? ["win32", "linux", "darwin"]
   : [process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux"];
 const packageJson = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
 const electronVersion = String(packageJson.devDependencies.electron).replace(/^[^\d]*/, "");
+const appIcon = path.join(root, "assets", "context-fabric-icon");
 await mkdir(output, { recursive: true });
 
+const escapedOutput = path.relative(root, output).replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replaceAll("\\", "[\\\\/]");
 const ignore = [
+  ...(escapedOutput && !escapedOutput.startsWith("..") ? [new RegExp(`^[\\\\/]${escapedOutput}(?:[\\\\/]|$)`)] : []),
   /^[\\/]release(?:[\\/]|$)/, /^[\\/]\.package-temp(?:[\\/]|$)/, /^[\\/]\.electron-package-cache(?:[\\/]|$)/, /^[\\/]\.context-fabric(?:[\\/]|$)/, /^[\\/]\.test-context-fabric-/, /^[\\/]\.git(?:[\\/]|$)/,
   /^[\\/]\.github(?:[\\/]|$)/, /^[\\/]\.agents(?:[\\/]|$)/, /^[\\/]docs(?:[\\/]|$)/, /^[\\/]scripts(?:[\\/]|$)/,
   /^[\\/]dist[\\/](?:tests|benchmarks)(?:[\\/]|$)/, /^[\\/]src[\\/](?!apps(?:[\\/]|$))/,
@@ -24,6 +27,7 @@ const outputs = [];
 for (const platform of requested) {
   const packaged = await packager({ dir: root, out: output, name: "Context Fabric", executableName: "context-fabric", appVersion: packageJson.version,
     electronVersion, platform, arch: "x64", overwrite: true, prune: true, asar: true, ignore, osxSign: false, appBundleId: "com.contextfabric.desktop",
+    icon: appIcon,
     download: { cacheRoot: path.join(root, ".electron-package-cache") } });
   outputs.push(...packaged.map(directory => ({ platform, directory, packagingMode: "electron-packager" })));
 }
@@ -72,7 +76,7 @@ if (process.platform === "win32" && requested.includes("darwin") && !outputs.som
     const finalPath = path.join(output, "Context Fabric-darwin-x64"); await rm(finalPath, { recursive: true, force: true });
     const app = new MacApp({ dir: root, out: output, name: "Context Fabric", executableName: "context-fabric", appVersion: packageJson.version,
       electronVersion, platform: "darwin", arch: "x64", prune: true, asar: false, prebuiltAsar: asarPath, osxSign: false,
-      appBundleId: "com.contextfabric.desktop" }, template);
+      appBundleId: "com.contextfabric.desktop", icon: appIcon }, template);
     const directory = await app.create();
     outputs.push({ platform: "darwin", directory, packagingMode: "materialized-framework-aliases" });
   } catch (error) { await rm(template, { recursive: true, force: true }); throw error; }
@@ -81,7 +85,7 @@ const missingPlatforms = requested.filter(platform => !outputs.some(output => ou
 if (missingPlatforms.length) throw new Error(`Electron Packager did not produce requested platform(s): ${missingPlatforms.join(", ")}`);
 
 async function bytes(directory) { let total = 0; for (const entry of await readdir(directory, { withFileTypes: true })) { const absolute = path.join(directory, entry.name); if (entry.isDirectory()) total += await bytes(absolute); else if (entry.isFile()) total += (await stat(absolute)).size; } return total; }
-const requiredAsarFiles = ["/dist/apps/desktop/main.js", "/dist/apps/desktop/credential-store.js", "/dist/core/indexing-worker.js", "/src/apps/desktop/index.html", "/src/apps/desktop/preload.cjs", "/src/apps/desktop/live-graph.bundle.js"];
+const requiredAsarFiles = ["/assets/context-fabric-icon.png", "/dist/apps/desktop/main.js", "/dist/apps/desktop/credential-store.js", "/dist/core/indexing-worker.js", "/dist/core/derivation-worker.js", "/src/apps/desktop/index.html", "/src/apps/desktop/preload.cjs", "/src/apps/desktop/live-graph.bundle.js"];
 const manifest = [];
 for (const item of outputs) {
   const asarPath = item.platform === "darwin" ? path.join(item.directory, "Context Fabric.app", "Contents", "Resources", "app.asar") : path.join(item.directory, "resources", "app.asar");

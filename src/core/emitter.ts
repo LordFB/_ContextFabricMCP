@@ -4,6 +4,7 @@ import type {
 } from "../shared/types.js";
 import type { BlobStore } from "../storage/blobs.js";
 import type { KnowledgeDatabase } from "../storage/database.js";
+import type { StatementSync } from "node:sqlite";
 import { stableId } from "./ids.js";
 import { normalizeConfidence, validateClaimCandidate, validateEntityCandidate, validateObservationCandidate, validateRelationshipCandidate } from "./validation.js";
 
@@ -21,28 +22,43 @@ export interface KnowledgeEmitter {
 }
 
 export class CoreKnowledgeEmitter implements KnowledgeEmitter {
+  private readonly statements: {
+    artifactUpsert: StatementSync; artifactFtsUpsert: StatementSync; entitySelect: StatementSync; entityUpsert: StatementSync;
+    entityFtsUpsert: StatementSync; entityProvenanceUpsert: StatementSync; relationshipUpsert: StatementSync;
+  };
   constructor(
     private readonly db: KnowledgeDatabase,
     private readonly blobs: BlobStore,
     private readonly projectId: ProjectId,
     private readonly producer: ProducerRef
-  ) {}
+  ) {
+    this.statements = {
+      artifactUpsert: db.raw.prepare(`INSERT INTO artifacts(id, project_id, source_id, artifact_type, external_id, uri, name, media_type, content_hash, content_ref_json, size_bytes, metadata_json, discovered_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET artifact_type=excluded.artifact_type, name=excluded.name, media_type=excluded.media_type, content_hash=excluded.content_hash, content_ref_json=excluded.content_ref_json, size_bytes=excluded.size_bytes, metadata_json=excluded.metadata_json`),
+      artifactFtsUpsert: db.raw.prepare("INSERT INTO fts_artifacts(artifact_id, content) VALUES (?, ?) ON CONFLICT(artifact_id) DO UPDATE SET content=excluded.content"),
+      entitySelect: db.raw.prepare("SELECT attributes_json,provenance_json,confidence,primary_artifact_id,primary_location_json FROM entities WHERE id=?"),
+      entityUpsert: db.raw.prepare(`INSERT INTO entities(id, project_id, kind, name, qualified_name, canonical_key, primary_artifact_id, primary_location_json, attributes_json, provenance_json, confidence, lifecycle, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name, qualified_name=excluded.qualified_name, primary_artifact_id=excluded.primary_artifact_id, primary_location_json=excluded.primary_location_json, attributes_json=excluded.attributes_json, provenance_json=excluded.provenance_json, confidence=excluded.confidence, lifecycle='active', updated_at=excluded.updated_at`),
+      entityFtsUpsert: db.raw.prepare("INSERT INTO fts_entities(entity_id, name, qualified_name, attributes) VALUES (?, ?, ?, ?) ON CONFLICT(entity_id) DO UPDATE SET name=excluded.name, qualified_name=excluded.qualified_name, attributes=excluded.attributes"),
+      entityProvenanceUpsert: db.raw.prepare("INSERT INTO entity_provenance(entity_id, artifact_id, producer_json, evidence_json, confidence) VALUES (?, ?, ?, ?, ?) ON CONFLICT(entity_id, artifact_id, producer_json) DO UPDATE SET evidence_json=excluded.evidence_json, confidence=excluded.confidence"),
+      relationshipUpsert: db.raw.prepare(`INSERT INTO relationships(id, project_id, type, source_entity_id, target_entity_id, attributes_json, confidence, status, evidence_json, producer_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET attributes_json=excluded.attributes_json, confidence=excluded.confidence, status=excluded.status, evidence_json=excluded.evidence_json, producer_json=excluded.producer_json, updated_at=excluded.updated_at`)
+    };
+  }
 
   async emitArtifact(candidate: ArtifactCandidate): Promise<ArtifactRef> {
     const id = stableId(this.projectId, "artifact", candidate.sourceId, candidate.externalId ?? candidate.uri);
     const now = new Date().toISOString();
     const blob = candidate.content ? await this.blobs.put(candidate.content, candidate.mediaType) : undefined;
-    this.db.raw.prepare(`INSERT INTO artifacts(id, project_id, source_id, artifact_type, external_id, uri, name, media_type, content_hash, content_ref_json, size_bytes, metadata_json, discovered_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET artifact_type=excluded.artifact_type, name=excluded.name, media_type=excluded.media_type, content_hash=excluded.content_hash, content_ref_json=excluded.content_ref_json, size_bytes=excluded.size_bytes, metadata_json=excluded.metadata_json`)
-      .run(id, this.projectId, candidate.sourceId, candidate.artifactType, candidate.externalId ?? null, candidate.uri,
+    this.statements.artifactUpsert.run(id, this.projectId, candidate.sourceId, candidate.artifactType, candidate.externalId ?? null, candidate.uri,
         candidate.name ?? null, candidate.mediaType ?? null, blob?.hash ?? null, blob ? JSON.stringify(blob) : null,
         blob?.sizeBytes ?? null, JSON.stringify(candidate.metadata ?? {}), now);
     if (candidate.content) {
       const text = candidate.mediaType?.startsWith("text/") || candidate.mediaType?.includes("json")
         ? new TextDecoder().decode(candidate.content) : "";
-      this.db.raw.prepare("INSERT INTO fts_artifacts(artifact_id, content) VALUES (?, ?) ON CONFLICT(artifact_id) DO UPDATE SET content=excluded.content")
-        .run(id, text);
+      this.statements.artifactFtsUpsert.run(id, text);
     }
     return { id };
   }
@@ -52,23 +68,18 @@ export class CoreKnowledgeEmitter implements KnowledgeEmitter {
     const id = stableId(this.projectId, candidate.kind, candidate.identity.strategy, candidate.identity.scope ?? "", candidate.identity.key);
     const now = new Date().toISOString();
     const confidence = normalizeConfidence(candidate.confidence);
-    const existing = this.db.raw.prepare("SELECT attributes_json,provenance_json,confidence,primary_artifact_id,primary_location_json FROM entities WHERE id=?").get(id), previousProvenance = existing ? JSON.parse(String(existing.provenance_json)) as Array<{ producer: ProducerRef; evidence: Evidence[]; confidence: number }> : [], producerKey = JSON.stringify(this.producer), sameProducer = previousProvenance.find(item => JSON.stringify(item.producer) === producerKey), combinedEvidence = [...new Map([...(sameProducer?.evidence ?? []), ...(candidate.evidence ?? [])].map(item => [JSON.stringify(item), item])).values()], provenance = [...previousProvenance.filter(item => JSON.stringify(item.producer) !== producerKey), { producer: this.producer, evidence: combinedEvidence, confidence: Math.max(confidence, sameProducer?.confidence ?? 0) }], attributes = { ...(existing ? JSON.parse(String(existing.attributes_json)) as Record<string, unknown> : {}), ...(candidate.attributes ?? {}) }, primaryArtifactId = candidate.primaryArtifact?.artifactId ?? (existing?.primary_artifact_id ? String(existing.primary_artifact_id) : null), primaryLocation = candidate.primaryArtifact ? JSON.stringify(candidate.primaryArtifact) : existing?.primary_location_json ? String(existing.primary_location_json) : null;
-    this.db.raw.prepare(`INSERT INTO entities(id, project_id, kind, name, qualified_name, canonical_key, primary_artifact_id, primary_location_json, attributes_json, provenance_json, confidence, lifecycle, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
-      ON CONFLICT(id) DO UPDATE SET name=excluded.name, qualified_name=excluded.qualified_name, primary_artifact_id=excluded.primary_artifact_id, primary_location_json=excluded.primary_location_json, attributes_json=excluded.attributes_json, provenance_json=excluded.provenance_json, confidence=excluded.confidence, lifecycle='active', updated_at=excluded.updated_at`)
-      .run(id, this.projectId, candidate.kind, candidate.name, candidate.qualifiedName ?? null, candidate.identity.key,
+    const existing = this.statements.entitySelect.get(id), previousProvenance = existing ? JSON.parse(String(existing.provenance_json)) as Array<{ producer: ProducerRef; evidence: Evidence[]; confidence: number }> : [], producerKey = JSON.stringify(this.producer), sameProducer = previousProvenance.find(item => JSON.stringify(item.producer) === producerKey), combinedEvidence = [...new Map([...(sameProducer?.evidence ?? []), ...(candidate.evidence ?? [])].map(item => [JSON.stringify(item), item])).values()], provenance = [...previousProvenance.filter(item => JSON.stringify(item.producer) !== producerKey), { producer: this.producer, evidence: combinedEvidence, confidence: Math.max(confidence, sameProducer?.confidence ?? 0) }], attributes = { ...(existing ? JSON.parse(String(existing.attributes_json)) as Record<string, unknown> : {}), ...(candidate.attributes ?? {}) }, primaryArtifactId = candidate.primaryArtifact?.artifactId ?? (existing?.primary_artifact_id ? String(existing.primary_artifact_id) : null), primaryLocation = candidate.primaryArtifact ? JSON.stringify(candidate.primaryArtifact) : existing?.primary_location_json ? String(existing.primary_location_json) : null;
+    this.statements.entityUpsert.run(id, this.projectId, candidate.kind, candidate.name, candidate.qualifiedName ?? null, candidate.identity.key,
         primaryArtifactId, primaryLocation,
         JSON.stringify(attributes), JSON.stringify(provenance), Math.max(confidence, Number(existing?.confidence ?? 0)), now, now);
-    this.db.raw.prepare("INSERT INTO fts_entities(entity_id, name, qualified_name, attributes) VALUES (?, ?, ?, ?) ON CONFLICT(entity_id) DO UPDATE SET name=excluded.name, qualified_name=excluded.qualified_name, attributes=excluded.attributes")
-      .run(id, candidate.name, candidate.qualifiedName ?? null, JSON.stringify(attributes));
+    this.statements.entityFtsUpsert.run(id, candidate.name, candidate.qualifiedName ?? null, JSON.stringify(attributes));
     const artifactIds = new Set<string>();
     for (const item of candidate.evidence ?? []) {
       if (item.artifactFragment) artifactIds.add(item.artifactFragment.artifactId);
       else if (item.kind === "artifact" && item.refId) artifactIds.add(item.refId);
     }
     if (candidate.primaryArtifact?.artifactId) artifactIds.add(candidate.primaryArtifact.artifactId);
-    const provenanceInsert = this.db.raw.prepare("INSERT INTO entity_provenance(entity_id, artifact_id, producer_json, evidence_json, confidence) VALUES (?, ?, ?, ?, ?) ON CONFLICT(entity_id, artifact_id, producer_json) DO UPDATE SET evidence_json=excluded.evidence_json, confidence=excluded.confidence");
-    for (const artifactId of artifactIds) provenanceInsert.run(id, artifactId, JSON.stringify(this.producer), JSON.stringify(candidate.evidence ?? []), confidence);
+    for (const artifactId of artifactIds) this.statements.entityProvenanceUpsert.run(id, artifactId, JSON.stringify(this.producer), JSON.stringify(candidate.evidence ?? []), confidence);
     return { id };
   }
 
@@ -95,9 +106,7 @@ export class CoreKnowledgeEmitter implements KnowledgeEmitter {
     const source = resolve(candidate.source), target = resolve(candidate.target);
     const id = stableId(this.projectId, "relationship", candidate.type, source, target);
     const now = new Date().toISOString();
-    this.db.raw.prepare(`INSERT INTO relationships(id, project_id, type, source_entity_id, target_entity_id, attributes_json, confidence, status, evidence_json, producer_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET attributes_json=excluded.attributes_json, confidence=excluded.confidence, status=excluded.status, evidence_json=excluded.evidence_json, producer_json=excluded.producer_json, updated_at=excluded.updated_at`)
-      .run(id, this.projectId, candidate.type, source, target, JSON.stringify(candidate.attributes ?? {}),
+    this.statements.relationshipUpsert.run(id, this.projectId, candidate.type, source, target, JSON.stringify(candidate.attributes ?? {}),
         normalizeConfidence(candidate.confidence), candidate.status ?? "observed", JSON.stringify(candidate.evidence),
         JSON.stringify(this.producer), now, now);
     return { id };
@@ -109,21 +118,23 @@ export class CoreKnowledgeEmitter implements KnowledgeEmitter {
     const id = stableId(this.projectId, "claim", candidate.claimType, JSON.stringify(candidate.subject), candidate.predicate,
       JSON.stringify(candidate.object ?? null), this.producer.pluginId);
     const record = { id, projectId: this.projectId, ...candidate, state: "proposed", producer: this.producer, createdAt: now, updatedAt: now, metadata: candidate.metadata ?? {} };
-    this.db.raw.prepare("INSERT INTO claims(id, project_id, record_json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET record_json=excluded.record_json")
-      .run(id, this.projectId, JSON.stringify(record));
+    const subjectKey = JSON.stringify(candidate.subject);
+    this.db.raw.prepare("INSERT INTO claims(id, project_id, record_json, claim_type, predicate, subject_key) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET record_json=excluded.record_json, claim_type=excluded.claim_type, predicate=excluded.predicate, subject_key=excluded.subject_key")
+      .run(id, this.projectId, JSON.stringify(record), candidate.claimType, candidate.predicate, subjectKey);
     this.db.raw.prepare("INSERT INTO fts_claims(claim_id, content) VALUES (?, ?) ON CONFLICT(claim_id) DO UPDATE SET content=excluded.content")
       .run(id, `${candidate.claimType} ${candidate.predicate} ${JSON.stringify(candidate.object ?? "")}`);
-    this.reconcileClaimConflicts(candidate.claimType, candidate.subject, candidate.predicate);
+    this.reconcileClaimConflicts(candidate.claimType, subjectKey, candidate.predicate);
     return { id };
   }
-  private reconcileClaimConflicts(claimType: string, subject: unknown, predicate: string): void {
-    const matching = this.db.raw.prepare("SELECT id, record_json FROM claims WHERE project_id=?").all(this.projectId).map(row => ({ id: String(row.id), record: JSON.parse(String(row.record_json)) as Record<string, unknown> }))
-      .filter(item => item.record.claimType === claimType && item.record.predicate === predicate && JSON.stringify(item.record.subject) === JSON.stringify(subject) && !["rejected", "superseded"].includes(String(item.record.state)));
+  private reconcileClaimConflicts(claimType: string, subjectKey: string, predicate: string): void {
+    const matching = this.db.raw.prepare("SELECT id, record_json FROM claims WHERE project_id=? AND claim_type=? AND predicate=? AND subject_key=?")
+      .all(this.projectId, claimType, predicate, subjectKey).map(row => ({ id: String(row.id), record: JSON.parse(String(row.record_json)) as Record<string, unknown> }))
+      .filter(item => !["rejected", "superseded"].includes(String(item.record.state)));
     if (new Set(matching.map(item => JSON.stringify(item.record.object))).size < 2) return;
-    const id = stableId(this.projectId, "conflict", claimType, JSON.stringify(subject), predicate), now = new Date().toISOString();
+    const id = stableId(this.projectId, "conflict", claimType, subjectKey, predicate), now = new Date().toISOString();
     for (const item of matching) { item.record.state = "conflicted"; item.record.updatedAt = now; this.db.raw.prepare("UPDATE claims SET record_json=? WHERE id=?").run(JSON.stringify(item.record), item.id); }
     this.db.raw.prepare("INSERT INTO conflicts(id, project_id, subject_json, claim_type, predicate, claim_ids_json, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?) ON CONFLICT(id) DO UPDATE SET claim_ids_json=excluded.claim_ids_json, status='open', updated_at=excluded.updated_at")
-      .run(id, this.projectId, JSON.stringify(subject), claimType, predicate, JSON.stringify(matching.map(item => item.id)), now, now);
+      .run(id, this.projectId, subjectKey, claimType, predicate, JSON.stringify(matching.map(item => item.id)), now, now);
   }
   async emitConcept(candidate: ConceptCandidate): Promise<ConceptRef> {
     const confidence = normalizeConfidence(candidate.confidence); if (!candidate.name.trim()) throw new Error("Concept name is required");
@@ -170,6 +181,8 @@ export class CoreKnowledgeEmitter implements KnowledgeEmitter {
       for (const candidate of batch.entities ?? []) await this.emitEntity(candidate);
       for (const candidate of batch.observations ?? []) await this.emitObservation(candidate);
       for (const candidate of batch.relationships ?? []) await this.emitRelationship(candidate);
+      for (const candidate of batch.claims ?? []) await this.emitClaim(candidate);
+      for (const candidate of batch.gaps ?? []) await this.emitGap(candidate);
     });
   }
 }

@@ -225,6 +225,19 @@ const migrations: Migration[] = [{
     CREATE INDEX idx_entities_qualified_name_nocase ON entities(qualified_name COLLATE NOCASE);
     CREATE INDEX idx_artifacts_name_nocase ON artifacts(name COLLATE NOCASE);
   `
+}, {
+  version: 15,
+  name: "indexed claim identity",
+  sql: `
+    ALTER TABLE claims ADD COLUMN claim_type TEXT;
+    ALTER TABLE claims ADD COLUMN predicate TEXT;
+    ALTER TABLE claims ADD COLUMN subject_key TEXT;
+    UPDATE claims SET
+      claim_type=json_extract(record_json, '$.claimType'),
+      predicate=json_extract(record_json, '$.predicate'),
+      subject_key=json_extract(record_json, '$.subject');
+    CREATE INDEX idx_claim_identity ON claims(project_id, claim_type, predicate, subject_key);
+  `
 }];
 
 export function migrate(db: DatabaseSync): void {

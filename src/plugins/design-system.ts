@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { Plugin, PluginInitContext } from "../core/plugin.js";
-import type { Artifact, Entity, EntityRef, Evidence, JsonObject } from "../shared/types.js";
+import type { Artifact, ClaimCandidate, Entity, EntityRef, Evidence, JsonObject, KnowledgeGapCandidate } from "../shared/types.js";
 
 interface ArtifactContent { artifact: Artifact; content?: string }
 interface FigmaRecord { ref: EntityRef; name: string; variants: string[]; artifact: Artifact }
@@ -20,22 +20,22 @@ function propMetadata(content: string, component: string): { props: JsonObject[]
 }
 
 export class DesignSystemPlugin implements Plugin {
-  readonly manifest = { id: "context.design-system", name: "Design System Intelligence", version: "0.1.0", apiVersion: "1",
+  readonly manifest = { id: "context.design-system", name: "Design System Intelligence", version: "0.1.1", apiVersion: "1",
     roles: ["extractor" as const, "resolver" as const, "enricher" as const], entrypoint: "dist/plugins/design-system.js" };
   private context?: PluginInitContext;
   async initialize(context: PluginInitContext): Promise<void> { this.context = context; }
   async start(): Promise<void> {
     const ctx = this.context; if (!ctx) throw new Error("Plugin was not initialized");
-    const codeComponents = await ctx.services.entities.list({ kinds: ["core:component"], limit: 25_000 }), tokens = new Map<string, { ref: EntityRef; used: boolean; artifact: Artifact }>(), figma: FigmaRecord[] = [];
+    const codeComponents = await ctx.services.entities.list({ kinds: ["core:component"], limit: 25_000 }), tokens = new Map<string, { ref: EntityRef; used: boolean; artifact: Artifact }>(), usedTokenNames = new Set<string>(), figma: FigmaRecord[] = [], claims: ClaimCandidate[] = [], gaps: KnowledgeGapCandidate[] = [];
     for await (const item of ctx.services.artifacts.scan()) if (item.content) {
-      await this.tokens(item, ctx, tokens); await this.enrichComponents(item, codeComponents, ctx); await this.stories(item, codeComponents, ctx);
+      await this.tokens(item, ctx, tokens, usedTokenNames, claims); await this.enrichComponents(item, codeComponents, ctx); await this.stories(item, codeComponents, ctx);
       if (/\.[jt]sx?$/.test(relative(item))) await this.hierarchy(item, codeComponents, ctx);
       const hardcoded = [...item.content.matchAll(/#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(/g)].filter(match => !item.content!.slice(Math.max(0, (match.index ?? 0) - 80), match.index).includes("--"));
-      if (hardcoded.length) await ctx.services.emit.emitGap({ type: "unsupported-pattern", title: `Hard-coded visual values in ${relative(item)}`, description: `${hardcoded.length} color values bypass design tokens.`,
+      if (hardcoded.length) gaps.push({ type: "unsupported-pattern", title: `Hard-coded visual values in ${relative(item)}`, description: `${hardcoded.length} color values bypass design tokens.`,
         targetRefs: [{ kind: "artifact", id: item.artifact.id }], evidence: ev(item.artifact, "Literal color usage"), priority: 40, confidence: 1 });
       if (item.artifact.artifactType === "figma:file" || item.artifact.uri.startsWith("figma://")) figma.push(...await this.figma(item, ctx, tokens));
     }
-    for await (const item of ctx.services.artifacts.scan()) if (item.content) for (const match of item.content.matchAll(/var\(\s*(--[A-Za-z0-9_-]+)/g)) { const token = tokens.get(match[1]!); if (token) token.used = true; }
+    for (const name of usedTokenNames) { const token = tokens.get(name); if (token) token.used = true; }
     const mappedCode = new Set<string>(), mappedFigma = new Set<string>();
     const componentsByName = new Map<string, Entity[]>(); for (const component of codeComponents) { const group = componentsByName.get(normalized(component.name)) ?? []; group.push(component); componentsByName.set(normalized(component.name), group); }
     for (const design of figma) {
@@ -48,17 +48,18 @@ export class DesignSystemPlugin implements Plugin {
         evidence: [...codeEvidence, ...ev(design.artifact, "Unique exact name and shared variant signal")], attributes: { method: "name+variant", categoricalConfidence: "strong structural match" } });
       mappedCode.add(code.id); mappedFigma.add(design.ref.id);
     }
-    for (const component of codeComponents) if (!mappedCode.has(component.id)) await ctx.services.emit.emitGap({ type: "missing-link", title: `Code component has no verified Figma mapping: ${component.name}`,
+    for (const component of codeComponents) if (!mappedCode.has(component.id)) gaps.push({ type: "missing-link", title: `Code component has no verified Figma mapping: ${component.name}`,
       targetRefs: [{ kind: "entity", id: component.id }], evidence: component.provenance.flatMap(item => item.evidence).slice(0, 10), priority: 50, confidence: 0.9 });
-    for (const design of figma) if (!mappedFigma.has(design.ref.id)) await ctx.services.emit.emitGap({ type: "missing-link", title: `Figma component has no verified code mapping: ${design.name}`,
+    for (const design of figma) if (!mappedFigma.has(design.ref.id)) gaps.push({ type: "missing-link", title: `Figma component has no verified code mapping: ${design.name}`,
       targetRefs: [{ kind: "entity", id: design.ref.id }], evidence: ev(design.artifact, "No multi-signal code match reached threshold"), priority: 50, confidence: 0.9 });
-    for (const [name, token] of tokens) if (!token.used) await ctx.services.emit.emitGap({ type: "missing-link", title: `Unused design token: ${name}`,
+    for (const [name, token] of tokens) if (!token.used) gaps.push({ type: "missing-link", title: `Unused design token: ${name}`,
       targetRefs: [{ kind: "entity", id: token.ref.id }], evidence: ev(token.artifact, "Token declared without indexed usage"), priority: 60, confidence: 0.95 });
-    for (const [name, items] of componentsByName) if (items.length > 1) await ctx.services.emit.emitGap({ type: "ambiguous-identity", title: `Duplicate component implementation: ${name}`,
+    for (const [name, items] of componentsByName) if (items.length > 1) gaps.push({ type: "ambiguous-identity", title: `Duplicate component implementation: ${name}`,
       targetRefs: items.map(item => ({ kind: "entity", id: item.id })), evidence: items.flatMap(item => item.provenance.flatMap(value => value.evidence)).slice(0, 20), priority: 30, confidence: 1 });
+    await ctx.services.emit.emitBatch({ claims, gaps });
   }
 
-  private async tokens(item: ArtifactContent, ctx: PluginInitContext, tokens: Map<string, { ref: EntityRef; used: boolean; artifact: Artifact }>): Promise<void> {
+  private async tokens(item: ArtifactContent, ctx: PluginInitContext, tokens: Map<string, { ref: EntityRef; used: boolean; artifact: Artifact }>, usedTokenNames: Set<string>, claims: ClaimCandidate[]): Promise<void> {
     const content = item.content!;
     const declarations = [...content.matchAll(/(--[A-Za-z0-9_-]+)\s*:\s*([^;}{]+)/g)].map(match => ({ name: match[1]!, value: match[2]!.trim(), category: "css-variable" }));
     if (/tokens?.*\.json$/i.test(relative(item))) try {
@@ -72,11 +73,11 @@ export class DesignSystemPlugin implements Plugin {
       const token = await ctx.services.emit.emitEntity({ kind: "core:design-token", name: declaration.name, qualifiedName: declaration.name,
         identity: { strategy: "semantic", scope: ctx.project.id, key: `design-token:${declaration.name.toLowerCase()}` }, attributes: { category: declaration.category },
         evidence: ev(item.artifact, `Design token declaration ${declaration.name}`), confidence: 1 });
-      await ctx.services.emit.emitClaim({ claimType: "context.design:token-value", subject: { entityId: token.id }, predicate: "has-value", object: declaration.value,
+      claims.push({ claimType: "context.design:token-value", subject: { entityId: token.id }, predicate: "has-value", object: declaration.value,
         confidence: 1, sourceClass: "deterministic", evidence: ev(item.artifact, `Declared token value ${declaration.value}`), metadata: { category: declaration.category } });
       const existing = tokens.get(declaration.name); tokens.set(declaration.name, { ref: token, used: existing?.used ?? false, artifact: item.artifact });
     }
-    for (const match of content.matchAll(/var\(\s*(--[A-Za-z0-9_-]+)/g)) { const token = tokens.get(match[1]!); if (token) token.used = true; }
+    for (const match of content.matchAll(/var\(\s*(--[A-Za-z0-9_-]+)/g)) usedTokenNames.add(match[1]!);
   }
 
   private async enrichComponents(item: ArtifactContent, components: Entity[], ctx: PluginInitContext): Promise<void> {

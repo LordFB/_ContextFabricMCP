@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import type { ContextFabricConfig } from "../core/config.js";
+import { effectiveWorkerConcurrency, type ContextFabricConfig } from "../core/config.js";
 import { LiveActivityBuffer, ThrottledActivitySink, type IndexActivityInput } from "../core/live.js";
 import { JsonLogger } from "../core/logger.js";
 import { ContextFabricRuntime } from "../core/runtime.js";
@@ -22,20 +22,123 @@ test("live activity stays bounded and reports real coalesced work", () => {
   sink.emit({ stage: "discovery", action: "completed", label: "scan complete" }, true);
   assert.equal(delivered.length, 2); assert.equal(delivered[1]?.coalesced, 1);
 
+  const lifecycle: IndexActivityInput[] = [], lifecycleSink = new ThrottledActivitySink(activity => lifecycle.push(activity), 10_000);
+  lifecycleSink.emit({ stage: "fingerprint", action: "checking", label: "file.ts" });
+  lifecycleSink.emit({ stage: "fingerprint", action: "completed", label: "file.ts" });
+  assert.deepEqual(lifecycle.map(activity => activity.action), ["checking", "completed"], "a displayed hot-stage row must receive its terminal event");
+
   const buffer = new LiveActivityBuffer(3);
   buffer.record({ stage: "operation", action: "started", label: "refresh" });
   buffer.record({ stage: "parsing", action: "completed", label: "one.ts" });
   buffer.record({ stage: "persistence", action: "changed", label: "one.ts" });
   buffer.record({ stage: "operation", action: "completed", label: "refresh" });
   const snapshot = buffer.snapshot();
-  assert.equal(snapshot.status, "idle"); assert.equal(snapshot.activities.length, 3); assert.equal(snapshot.sequence, 4);
+  assert.equal(snapshot.status, "idle"); assert.equal(snapshot.activities.length, 0); assert.equal(snapshot.sequence, 4);
+  assert.ok(snapshot.activities.every(activity => ["started", "checking"].includes(activity.action)));
+  assert.ok(!snapshot.activities.some(activity => activity.stage === "operation" && activity.label === "refresh"), "completed tasks leave the feed");
+
+  buffer.record({ operationId: "first", stage: "operation", action: "started", label: "refresh" });
+  buffer.record({ operationId: "first", stage: "enrichment", action: "checking", label: "architecture", detail: "10s elapsed" });
+  buffer.record({ operationId: "second", stage: "operation", action: "started", label: "refresh" });
+  assert.equal(buffer.snapshot().activities.length, 1, "a restarted worker supersedes stale in-progress rows");
+  buffer.record({ operationId: "second", stage: "enrichment", action: "started", label: "design" });
+  buffer.record({ operationId: "second", stage: "operation", action: "checking", label: "refresh", detail: "heartbeat" });
+  assert.deepEqual(buffer.snapshot().activities.map(item => item.label), ["design", "refresh"], "heartbeats update rows without changing their stable positions");
+  buffer.record({ operationId: "second", stage: "operation", action: "completed", label: "refresh" });
+  assert.equal(buffer.snapshot().status, "idle"); assert.equal(buffer.snapshot().activities.length, 0);
 });
 
 test("project discovery obeys its configured hard file ceiling", async () => {
   const directory = await temporary(); for (const name of ["one.txt", "two.txt", "three.txt"]) await writeFile(path.join(directory, name), name);
-  const config: ContextFabricConfig = { project: { id: "bounded", name: "Bounded", rootPath: directory }, dataDir: path.join(directory, ".context-fabric", "data"), workerConcurrency: 1, pluginConfig: {}, projectSource: { enabled: true, maxFiles: 2 } }, runtime = new ContextFabricRuntime(config), coordinator = new IndexingCoordinator(runtime, directory, new JsonLogger(() => undefined));
-  try { const result = await coordinator.filesystem.sync(); assert.equal(result.discovered, 2); assert.ok(result.diagnostics.some(item => item.includes("maxFiles=2"))); }
+  const activities: IndexActivityInput[] = [], config: ContextFabricConfig = { project: { id: "bounded", name: "Bounded", rootPath: directory }, dataDir: path.join(directory, ".context-fabric", "data"), workerConcurrency: 1, pluginConfig: {}, projectSource: { enabled: true, maxFiles: 2 } }, runtime = new ContextFabricRuntime(config), coordinator = new IndexingCoordinator(runtime, directory, new JsonLogger(() => undefined), activity => activities.push(activity));
+  try {
+    const result = await coordinator.filesystem.sync(); assert.equal(result.discovered, 2); assert.ok(result.diagnostics.some(item => item.includes("maxFiles=2")));
+    const scan = activities.filter(activity => activity.label === "Files scanned");
+    assert.equal(scan[0]?.action, "started"); assert.equal(scan.at(-1)?.action, "completed");
+    assert.ok(scan.slice(1, -1).every(activity => activity.action === "checking")); assert.match(scan.at(-1)?.detail ?? "", /2 files/);
+    assert.ok(!activities.some(activity => activity.label === "Scanning project root"), "discovery should update one stable files-scanned row");
+  }
   finally { coordinator.close(); runtime.close(); await cleanup(directory); }
+});
+
+test("fingerprinting uses bounded memory-aware parallel lanes", async () => {
+  const directory = await temporary(), config: ContextFabricConfig = { project: { id: "fingerprint-lanes", name: "Fingerprint lanes", rootPath: directory }, dataDir: path.join(directory, ".context-fabric", "data"), workerConcurrency: 4, resourcePolicy: { profile: "performance", indexingWorkerMemoryMb: 4_096 }, pluginConfig: {} };
+  const runtime = new ContextFabricRuntime(config), wide = new FilesystemIndexer(runtime, directory, new JsonLogger(() => undefined)), constrained = new FilesystemIndexer(runtime, directory, new JsonLogger(() => undefined), { maxFileBytes: 50 * 1_048_576, fingerprintConcurrency: 32 });
+  try {
+    assert.equal(wide.resourceState().fingerprintConcurrency, 16);
+    runtime.config.resourcePolicy!.indexingWorkerMemoryMb = 512;
+    const memoryBounded = new FilesystemIndexer(runtime, directory, new JsonLogger(() => undefined), { maxFileBytes: 50 * 1_048_576, fingerprintConcurrency: 32 });
+    try { assert.equal(memoryBounded.resourceState().fingerprintConcurrency, 5); assert.equal(constrained.resourceState().fingerprintConcurrency, 16); }
+    finally { memoryBounded.close(); }
+  } finally { wide.close(); constrained.close(); runtime.close(); await cleanup(directory); }
+});
+
+test("long indexing stages emit useful bounded heartbeat status", async () => {
+  const directory = await temporary(), config: ContextFabricConfig = { project: { id: "heartbeat", name: "Heartbeat", rootPath: directory }, dataDir: path.join(directory, ".context-fabric", "data"), workerConcurrency: 1, pluginConfig: {}, projectSource: { enabled: false } };
+  const runtime = new ContextFabricRuntime(config), activities: IndexActivityInput[] = [], coordinator = new IndexingCoordinator(runtime, directory, new JsonLogger(() => undefined), activity => activities.push(activity));
+  try {
+    const stage = coordinator as unknown as { stage<T>(operationId: string, label: string, work: () => Promise<T>, count: (result: T) => number, progress: { current(): number; unit: string }): Promise<T> };
+    await stage.stage("heartbeat-operation", "enrichment:heartbeat", async () => { await new Promise(resolve => setTimeout(resolve, 1_100)); return 7; }, result => result, { current: () => 7, unit: "claims" });
+    const heartbeat = activities.find(activity => activity.action === "checking" && activity.label === "enrichment:heartbeat");
+    assert.ok(heartbeat); assert.match(String(heartbeat.detail), /7 claims total/); assert.match(String(heartbeat.detail), /elapsed/); assert.match(String(heartbeat.detail), /MiB RSS/); assert.match(String(heartbeat.detail), /MiB heap/);
+  } finally { coordinator.close(); runtime.close(); await cleanup(directory); }
+});
+
+test("derivation scheduler reaches but never exceeds configured parallelism", async () => {
+  const directory = await temporary();
+  const config: ContextFabricConfig = { project: { id: "parallel", name: "Parallel", rootPath: directory }, dataDir: path.join(directory, ".context-fabric", "data"), workerConcurrency: 3, pluginConfig: {}, resourcePolicy: { profile: "performance" }, projectSource: { enabled: false } };
+  const runtime = new ContextFabricRuntime(config), coordinator = new IndexingCoordinator(runtime, directory, new JsonLogger(() => undefined));
+  let active = 0, maximum = 0;
+  try {
+    const scheduler = coordinator as unknown as {
+      runDerivationWorker(task: unknown, concurrency: number): Promise<void>;
+      runDerivationGroup(operationId: string, tasks: unknown[], concurrency: number): Promise<void>;
+      effectiveConcurrency(): number;
+    };
+    scheduler.runDerivationWorker = async (_task, concurrency) => {
+      assert.equal(concurrency, 3);
+      active++; maximum = Math.max(maximum, active);
+      await new Promise(resolve => setTimeout(resolve, 30));
+      active--;
+    };
+    const tasks = Array.from({ length: 8 }, (_, index) => ({ stage: `enrichment:architecture ${index + 1}/8`, plugin: "architecture", table: "claims", unit: "claims" }));
+    assert.equal(scheduler.effectiveConcurrency(), 3);
+    await scheduler.runDerivationGroup("parallel-test", tasks, scheduler.effectiveConcurrency());
+    assert.equal(maximum, 3, "the queue should fill all configured worker slots without oversubscribing");
+    assert.equal(effectiveWorkerConcurrency({ ...config, workerConcurrency: 16 }), 6, "the memory budget must cap a large configured worker ceiling");
+    assert.equal(effectiveWorkerConcurrency({ ...config, workerConcurrency: 16, resourcePolicy: { ...config.resourcePolicy!, profile: "shadow" } }), 2);
+  } finally { coordinator.close(); runtime.close(); await cleanup(directory); }
+});
+
+test("an isolate OOM drains the pool before one larger bounded retry", async () => {
+  const directory = await temporary();
+  const config: ContextFabricConfig = { project: { id: "oom-retry", name: "OOM retry", rootPath: directory }, dataDir: path.join(directory, ".context-fabric", "data"), workerConcurrency: 2, pluginConfig: {}, resourcePolicy: { profile: "performance", indexingWorkerMemoryMb: 3_072 }, projectSource: { enabled: false } };
+  const runtime = new ContextFabricRuntime(config), coordinator = new IndexingCoordinator(runtime, directory, new JsonLogger(() => undefined));
+  const attempts: Array<{ concurrency: number; minimumMemoryMb?: number }> = [];
+  try {
+    const scheduler = coordinator as unknown as {
+      runDerivationWorker(task: unknown, concurrency: number, minimumMemoryMb?: number): Promise<void>;
+      runDerivationGroup(operationId: string, tasks: unknown[], concurrency: number): Promise<void>;
+    };
+    scheduler.runDerivationWorker = async (_task, concurrency, minimumMemoryMb) => {
+      attempts.push({ concurrency, ...(minimumMemoryMb === undefined ? {} : { minimumMemoryMb }) });
+      if (concurrency > 1) { const error = new Error("Worker terminated due to reaching memory limit") as NodeJS.ErrnoException; error.code = "ERR_WORKER_OUT_OF_MEMORY"; throw error; }
+    };
+    await scheduler.runDerivationGroup("oom-test", [{ stage: "enrichment:architecture 1/1", plugin: "architecture", table: "claims", unit: "claims" }], 2);
+    assert.deepEqual(attempts, [{ concurrency: 2 }, { concurrency: 1, minimumMemoryMb: 4_096 }]);
+  } finally { coordinator.close(); runtime.close(); await cleanup(directory); }
+});
+
+test("project operation heartbeat replaces a stale starting state", async () => {
+  const directory = await temporary();
+  const config: ContextFabricConfig = { project: { id: "operation-heartbeat", name: "Operation heartbeat", rootPath: directory }, dataDir: path.join(directory, ".context-fabric", "data"), workerConcurrency: 1, pluginConfig: {}, projectSource: { enabled: false } };
+  const runtime = new ContextFabricRuntime(config), activities: IndexActivityInput[] = [], coordinator = new IndexingCoordinator(runtime, directory, new JsonLogger(() => undefined), activity => activities.push(activity));
+  try {
+    const subject = coordinator as unknown as { operation<T>(type: string, work: (operationId: string) => Promise<T>): Promise<T> };
+    await subject.operation("project-refresh", async () => { await new Promise(resolve => setTimeout(resolve, 1_100)); return true; });
+    const heartbeat = activities.find(activity => activity.stage === "operation" && activity.action === "checking" && activity.label === "project-refresh");
+    assert.ok(heartbeat); assert.match(String(heartbeat.detail), /elapsed/);
+  } finally { coordinator.close(); runtime.close(); await cleanup(directory); }
 });
 
 test("files above the absolute 50 MiB ceiling are referenced without reading content", async () => {

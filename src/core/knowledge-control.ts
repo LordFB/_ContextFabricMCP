@@ -37,7 +37,8 @@ export class KnowledgeControlService {
     const id = stableId(this.projectId, "claim", "context.architecture:role", entityId, "has-role", role, "human"), now = annotation.createdAt;
     const record = { id, projectId: this.projectId, claimType: "context.architecture:role", subject: { entityId }, predicate: "has-role", object: role, confidence: 1,
       state: "accepted", sourceClass: "human", evidence: [{ kind: "human", refId: annotation.id, explanation: "Human architecture-role correction" }], producer: { pluginId: "core.human", pluginVersion: "1", component: "human" }, createdAt: now, updatedAt: now, metadata: {} };
-    this.db.raw.prepare("INSERT INTO claims(id, project_id, record_json) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET record_json=excluded.record_json").run(id, this.projectId, JSON.stringify(record));
+    this.db.raw.prepare("INSERT INTO claims(id, project_id, record_json, claim_type, predicate, subject_key) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET record_json=excluded.record_json, claim_type=excluded.claim_type, predicate=excluded.predicate, subject_key=excluded.subject_key")
+      .run(id, this.projectId, JSON.stringify(record), record.claimType, record.predicate, JSON.stringify(record.subject));
     this.reconcileHumanClaim(record);
     this.learnArchitectureSuffix(entityId, role);
   }

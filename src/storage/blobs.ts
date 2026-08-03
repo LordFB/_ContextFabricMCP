@@ -4,12 +4,14 @@ import path from "node:path";
 import type { BlobRef } from "../shared/types.js";
 
 export class BlobStore {
+  private readonly readyDirectories = new Set<string>();
   constructor(private readonly root: string) {}
   private pathFor(hash: string): string { return path.join(this.root, "sha256", hash.slice(0, 2), hash); }
   async put(content: Uint8Array, mediaType?: string): Promise<BlobRef> {
     const hash = createHash("sha256").update(content).digest("hex");
     const target = this.pathFor(hash);
-    await mkdir(path.dirname(target), { recursive: true });
+    const directory = path.dirname(target);
+    if (!this.readyDirectories.has(directory)) { await mkdir(directory, { recursive: true }); this.readyDirectories.add(directory); }
     try { await writeFile(target, content, { flag: "wx" }); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     const ref: BlobRef = { hash, sizeBytes: content.byteLength };

@@ -1,10 +1,13 @@
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer } from "node:http";
 import readline from "node:readline";
+import { McpServer as ProtocolMcpServer, createMcpHandler } from "@modelcontextprotocol/server";
+import { localhostHostValidation, localhostOriginValidation, toNodeHandler, type NodeIncomingMessageLike } from "@modelcontextprotocol/node";
+import { z } from "zod";
 import type { KnowledgeApi } from "../core/knowledge-api.js";
 
 interface RpcRequest { jsonrpc: "2.0"; id?: string | number; method: string; params?: Record<string, unknown> }
 interface RpcResponse { jsonrpc: "2.0"; id?: string | number | undefined; result?: unknown; error?: { code: number; message: string } }
-const MAX_HTTP_REQUEST_BYTES = 1024 * 1024;
+const MCP_PROTOCOL_VERSION = "2025-06-18";
 
 const tools = [
   { name: "search", description: "Find exact symbols and named project entities, optionally filtered by kind and confidence.", inputSchema: { type: "object", properties: { query: { type: "string" }, limit: { type: "number" }, kinds: { type: "array", items: { type: "string" } }, confidenceMin: { type: "number" } }, required: ["query"] } },
@@ -18,9 +21,9 @@ const tools = [
 export class McpServer {
   constructor(private readonly knowledge: KnowledgeApi) {}
   async handle(request: RpcRequest): Promise<RpcResponse | undefined> {
-    if (request.method === "notifications/initialized") return undefined;
+    if (request.id === undefined && request.method.startsWith("notifications/")) return undefined;
     try {
-      if (request.method === "initialize") return { jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } }, serverInfo: { name: "context-fabric", version: "0.1.0" } } };
+      if (request.method === "initialize") return { jsonrpc: "2.0", id: request.id, result: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: { tools: { listChanged: false }, resources: { subscribe: false, listChanged: false } }, serverInfo: { name: "context-fabric", version: "0.1.0" } } };
       if (request.method === "ping") return { jsonrpc: "2.0", id: request.id, result: {} };
       if (request.method === "tools/list") return { jsonrpc: "2.0", id: request.id, result: { tools } };
       if (request.method === "resources/list") { const entities = await this.knowledge.search({ text: "", limit: 100 }); return { jsonrpc: "2.0", id: request.id, result: { resources: entities.items.map(item => ({ uri: `context-fabric://entity/${item.id}`, name: item.name, mimeType: "application/json", description: item.kind })) } }; }
@@ -47,19 +50,45 @@ export class McpServer {
   }
 
   listenHttp(port = 7341, host = "127.0.0.1") {
-    const server = createServer((request, response) => void this.http(request, response));
+    const handler = createMcpHandler(() => this.protocolServer(), {
+      legacy: "stateless",
+      responseMode: "auto",
+      onerror: error => console.error("MCP protocol error", error)
+    });
+    const serveMcp = toNodeHandler(handler, { onerror: error => console.error("MCP HTTP adapter error", error) });
+    const validateHost = localhostHostValidation();
+    const validateOrigin = localhostOriginValidation();
+    const server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      if (request.method === "GET" && url.pathname === "/health") {
+        response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+        response.end(JSON.stringify({ status: "ready" }));
+        return;
+      }
+      if (url.pathname !== "/mcp") { response.writeHead(404); response.end(); return; }
+      if (!validateHost(request, response) || !validateOrigin(request, response)) return;
+      request.method ??= "GET";
+      void serveMcp(request as NodeIncomingMessageLike, response);
+    });
+    server.once("close", () => { void handler.close(); });
     server.listen(port, host); return server;
   }
-  private async http(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    if (request.method === "GET" && request.url === "/health") { response.writeHead(200, { "content-type": "application/json" }); response.end('{"status":"ready"}'); return; }
-    if (request.method !== "POST" || request.url !== "/mcp") { response.writeHead(404); response.end(); return; }
-    const chunks: Buffer[] = []; let bytes = 0;
-    for await (const chunk of request) {
-      const buffer = Buffer.from(chunk); bytes += buffer.byteLength;
-      if (bytes > MAX_HTTP_REQUEST_BYTES) { response.writeHead(413, { "content-type": "application/json", connection: "close" }); response.end('{"error":"MCP request exceeds the 1 MiB limit"}'); return; }
-      chunks.push(buffer);
-    }
-    try { const result = await this.handle(JSON.parse(Buffer.concat(chunks).toString("utf8")) as RpcRequest); response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify(result ?? {})); }
-    catch (error) { response.writeHead(400, { "content-type": "application/json" }); response.end(JSON.stringify({ error: String(error) })); }
+
+  private protocolServer(): ProtocolMcpServer {
+    const server = new ProtocolMcpServer({ name: "context-fabric", version: "0.1.0" });
+    const result = (value: unknown) => ({
+      content: [{ type: "text" as const, text: JSON.stringify(value) }],
+      ...(value && typeof value === "object" && !Array.isArray(value) ? { structuredContent: value as Record<string, unknown> } : {})
+    });
+    server.registerTool("search", { description: tools[0]!.description, inputSchema: z.object({ query: z.string(), limit: z.number().optional(), kinds: z.array(z.string()).optional(), confidenceMin: z.number().optional() }) },
+      async args => result(await this.knowledge.search({ text: args.query, ...(args.limit !== undefined ? { limit: args.limit } : {}), ...(args.kinds ? { kinds: args.kinds } : {}), ...(args.confidenceMin !== undefined ? { confidenceMin: args.confidenceMin } : {}) })));
+    server.registerTool("inspect", { description: tools[1]!.description, inputSchema: z.object({ entityId: z.string() }) }, async args => result(await this.knowledge.inspect({ id: args.entityId })));
+    server.registerTool("source", { description: tools[2]!.description, inputSchema: z.object({ artifactId: z.string() }) }, async args => result(await this.knowledge.source({ id: args.artifactId })));
+    server.registerTool("context", { description: tools[3]!.description, inputSchema: z.object({ query: z.string(), mode: z.enum(["compact", "standard", "deep"]).optional(), consumer: z.enum(["coding", "architecture", "human"]).optional() }) },
+      async args => result(await this.knowledge.context({ query: args.query, ...(args.mode ? { mode: args.mode } : {}), ...(args.consumer ? { consumer: args.consumer } : {}) })));
+    server.registerTool("architecture", { description: tools[4]!.description, inputSchema: z.object({}) }, async () => result(await this.knowledge.architecture()));
+    server.registerTool("trace", { description: tools[5]!.description, inputSchema: z.object({ startId: z.string(), endId: z.string().optional(), maxDepth: z.number().optional() }) },
+      async args => result(await this.knowledge.trace({ startId: args.startId, ...(args.endId ? { endId: args.endId } : {}), ...(args.maxDepth !== undefined ? { maxDepth: args.maxDepth } : {}) })));
+    return server;
   }
 }

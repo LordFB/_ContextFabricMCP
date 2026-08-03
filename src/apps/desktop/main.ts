@@ -1,8 +1,8 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, shell, Tray } from "electron";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig, saveConfig } from "../../core/config.js";
+import { DEFAULT_INDEXING_WORKER_MEMORY_MB, effectiveWorkerConcurrency, loadConfig, MAX_WORKER_CONCURRENCY, saveConfig } from "../../core/config.js";
 import { ContextFabricRuntime } from "../../core/runtime.js";
 import type { LiveGraphCursor } from "../../core/knowledge-api.js";
 import { JsonLogger } from "../../core/logger.js";
@@ -14,11 +14,13 @@ import { LiveActivityBuffer, type IndexActivityInput } from "../../core/live.js"
 import { assertSafeResetDataPaths, clearOwnedApplicationData } from "./reset-data.js";
 import { managedDataDirectory, relocateDataDirectory } from "./data-location.js";
 import { DesktopMcpHost } from "./mcp-host.js";
+import { trayPresentation } from "./tray-status.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let runtime: ContextFabricRuntime | undefined, coordinator: IndexingCoordinator | undefined, backgroundIndexing: BackgroundIndexingClient | undefined;
-let dashboard: BrowserWindow | undefined, credentialStore: ElectronCredentialStore | undefined;
+let dashboard: BrowserWindow | undefined, tray: Tray | undefined, credentialStore: ElectronCredentialStore | undefined;
 let liveActivity = new LiveActivityBuffer();
+let isQuitting = false, trayRunPending = false, trayPresentationSignature = "";
 const desktopMcp = new DesktopMcpHost();
 const cliValue = (name: string): string | undefined => process.argv.find(argument => argument.startsWith(`--${name}=`))?.slice(name.length + 3);
 const captureUrl = cliValue("context-fabric-capture-url"), captureOutput = cliValue("context-fabric-capture-output");
@@ -26,10 +28,49 @@ const captureUrl = cliValue("context-fabric-capture-url"), captureOutput = cliVa
 const activeRuntime = (): ContextFabricRuntime => { if (!runtime) throw new Error("No project is open"); return runtime; };
 const activeCoordinator = (): IndexingCoordinator => { if (!coordinator) throw new Error("No project is open"); return coordinator; };
 const activeBackground = (): BackgroundIndexingClient => { if (!backgroundIndexing) throw new Error("No project is open"); return backgroundIndexing; };
-const projectInfo = () => ({ id: activeRuntime().config.project.id, name: activeRuntime().config.project.name, rootPath: activeRuntime().config.project.rootPath, dataDir: activeRuntime().config.dataDir });
+const projectInfo = () => ({ id: activeRuntime().config.project.id, name: activeRuntime().config.project.name, rootPath: activeRuntime().config.project.rootPath, dataDir: activeRuntime().config.dataDir, workerConcurrency: activeRuntime().config.workerConcurrency, maxWorkerConcurrency: MAX_WORKER_CONCURRENCY });
 const desktopSettingsPath = () => path.join(app.getPath("userData"), "desktop-settings.json");
 const credentialStorePath = () => path.join(app.getPath("userData"), "provider-credentials.json");
 const isFilesystemRoot = (value: string): boolean => { const resolved = path.resolve(value); return resolved === path.parse(resolved).root; };
+
+function showDashboard(): void {
+  if (!dashboard || dashboard.isDestroyed()) { void createWindow().catch(error => console.error("Could not open dashboard", error)); return; }
+  if (dashboard.isMinimized()) dashboard.restore();
+  dashboard.show(); dashboard.focus();
+}
+
+function restartApplication(): void { isQuitting = true; app.relaunch(); app.quit(); }
+function quitApplication(): void { isQuitting = true; app.quit(); }
+
+async function startTrayRun(): Promise<void> {
+  if (trayRunPending || liveActivity.snapshot().status === "active") return;
+  trayRunPending = true; refreshTray();
+  try { await activeBackground().sync(); }
+  catch (error) { console.error("Tray indexing run failed", error); }
+  finally { trayRunPending = false; refreshTray(); }
+}
+
+function refreshTray(): void {
+  if (!tray || tray.isDestroyed()) return;
+  const presentation = trayPresentation(liveActivity.snapshot(), trayRunPending), signature = JSON.stringify(presentation);
+  if (signature === trayPresentationSignature) return;
+  trayPresentationSignature = signature; tray.setToolTip(presentation.tooltip);
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: "Open Context Fabric", click: showDashboard },
+    { label: presentation.statusLabel, enabled: false },
+    { type: "separator" },
+    { label: "Run indexing now", enabled: presentation.canStartRun, click: () => { void startTrayRun(); } },
+    { type: "separator" },
+    { label: "Restart Context Fabric", click: restartApplication },
+    { label: "Close Context Fabric", click: quitApplication }
+  ]));
+}
+
+function createTray(): void {
+  if (tray && !tray.isDestroyed()) return;
+  tray = new Tray(path.join(app.getAppPath(), "assets", "context-fabric-icon.png"));
+  tray.setTitle("Context Fabric"); tray.on("click", showDashboard); tray.on("double-click", showDashboard); refreshTray();
+}
 
 async function clearAllApplicationData(): Promise<void> {
   if (liveActivity.snapshot().status === "active") throw new Error("Wait for the active indexing operation to finish before resetting Context Fabric");
@@ -60,10 +101,11 @@ async function openProject(rootPath: string, force = false): Promise<ReturnType<
   const selectedRoot = path.resolve(rootPath), selected = await stat(selectedRoot); if (!selected.isDirectory()) throw new Error("Working directory must be a folder");
   if (!force && runtime?.config.project.rootPath === selectedRoot) return projectInfo();
   const config = await loadConfig(selectedRoot), nextRuntime = new ContextFabricRuntime(config, new JsonLogger(), credentialStore), nextActivity = new LiveActivityBuffer();
-  const publish = (input: IndexActivityInput) => { const activity = nextActivity.record(input); if (dashboard && !dashboard.isDestroyed()) dashboard.webContents.send("context-fabric:activity", activity); };
+  const publish = (input: IndexActivityInput) => { const activity = nextActivity.record(input); refreshTray(); if (dashboard && !dashboard.isDestroyed()) dashboard.webContents.send("context-fabric:activity", activity); };
   const nextCoordinator = new IndexingCoordinator(nextRuntime, config.project.rootPath, new JsonLogger(), publish), nextBackground = new BackgroundIndexingClient(config, config.project.rootPath, publish);
   const previousRuntime = runtime, previousCoordinator = coordinator; runtime = nextRuntime; coordinator = nextCoordinator; backgroundIndexing = nextBackground;
   liveActivity = nextActivity;
+  trayPresentationSignature = ""; refreshTray();
   await desktopMcp.stop(); previousCoordinator?.close(); previousRuntime?.close();
   const mcp = await desktopMcp.start(nextRuntime.knowledge); if (mcp.status !== "ready") console.warn("Desktop MCP server unavailable", mcp.error);
   await mkdir(path.dirname(desktopSettingsPath()), { recursive: true }); await writeFile(desktopSettingsPath(), `${JSON.stringify({ workingDirectory: selectedRoot }, null, 2)}\n`);
@@ -89,12 +131,25 @@ async function configureOAuthProvider(input: Record<string, unknown>): Promise<v
 }
 
 async function createWindow(): Promise<BrowserWindow> {
-  const win = new BrowserWindow({ width: 1180, height: 760, backgroundColor: "#101419", webPreferences: { preload: path.resolve(here, "../../../src/apps/desktop/preload.cjs"), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: true } });
+  const icon = path.join(app.getAppPath(), "assets", "context-fabric-icon.png");
+  const win = new BrowserWindow({ width: 1180, height: 760, minWidth: 780, minHeight: 560, frame: false, autoHideMenuBar: true, title: "Context Fabric", icon, backgroundColor: "#101419", webPreferences: { preload: path.resolve(here, "../../../src/apps/desktop/preload.cjs"), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: true } });
+  dashboard = win;
+  win.on("close", event => { if (!isQuitting) { event.preventDefault(); win.hide(); } });
+  win.on("closed", () => { if (dashboard === win) dashboard = undefined; });
+  const publishMaximized = () => { if (!win.isDestroyed()) win.webContents.send("context-fabric:window-maximized", win.isMaximized()); };
+  win.on("maximize", publishMaximized); win.on("unmaximize", publishMaximized); win.on("enter-full-screen", publishMaximized); win.on("leave-full-screen", publishMaximized);
   if (process.env.CONTEXT_FABRIC_SMOKE === "1") win.webContents.on("preload-error", (_event, preloadPath, error) => console.error("Preload failed", preloadPath, error));
   await win.loadFile(path.resolve(here, "../../../src/apps/desktop/index.html")); return win;
 }
 
 function registerIpc(): void {
+  const senderWindow = (event: Electron.IpcMainInvokeEvent): BrowserWindow => {
+    const win = BrowserWindow.fromWebContents(event.sender); if (!win || win !== dashboard || win.isDestroyed()) throw new Error("Window control is unavailable"); return win;
+  };
+  ipcMain.handle("context-fabric:window-minimize", event => senderWindow(event).minimize());
+  ipcMain.handle("context-fabric:window-toggle-maximize", event => { const win = senderWindow(event); if (win.isMaximized()) win.unmaximize(); else win.maximize(); return win.isMaximized(); });
+  ipcMain.handle("context-fabric:window-close", event => senderWindow(event).close());
+  ipcMain.handle("context-fabric:window-is-maximized", event => senderWindow(event).isMaximized());
   ipcMain.handle("context-fabric:project", () => projectInfo());
   ipcMain.handle("context-fabric:mcp-status", () => desktopMcp.status());
   ipcMain.handle("context-fabric:choose-working-directory", async () => { const result = await dialog.showOpenDialog(dashboard!, { title: "Choose project working directory", defaultPath: activeRuntime().config.project.rootPath, properties: ["openDirectory", "createDirectory"] }); if (result.canceled || !result.filePaths[0]) return projectInfo(); if (isFilesystemRoot(result.filePaths[0])) { await dialog.showMessageBox(dashboard!, { type: "warning", title: "Choose a project folder", message: "An entire filesystem or drive is too broad to use as one Context Fabric project.", detail: "Choose a repository, monorepo, or other bounded project directory inside the drive.", buttons: ["OK"] }); return projectInfo(); } return openProject(result.filePaths[0]); });
@@ -121,14 +176,19 @@ function registerIpc(): void {
   ipcMain.handle("context-fabric:context", (_event, query: string, mode: "compact" | "standard" | "deep" = "standard") => activeRuntime().knowledge.context({ query, mode, consumer: "human" }));
   ipcMain.handle("context-fabric:operations", () => activeRuntime().knowledge.operations());
   ipcMain.handle("context-fabric:overview", () => activeRuntime().knowledge.overview());
-  ipcMain.handle("context-fabric:live", async () => ({ ...liveActivity.snapshot(), profile: activeRuntime().config.resourcePolicy?.profile ?? "shadow", graph: await activeRuntime().knowledge.liveGraph() }));
+  ipcMain.handle("context-fabric:live", async () => { const current = activeRuntime().config, profile = current.resourcePolicy?.profile ?? "shadow"; return { ...liveActivity.snapshot(), profile, configuredConcurrency: current.workerConcurrency, effectiveConcurrency: effectiveWorkerConcurrency(current), graph: await activeRuntime().knowledge.liveGraph() }; });
   ipcMain.handle("context-fabric:live-graph-page", (_event, before?: LiveGraphCursor) => activeRuntime().knowledge.liveGraph(512, before));
   ipcMain.handle("context-fabric:set-resource-profile", async (_event, profile: "shadow" | "performance") => {
     if (!(["shadow", "performance"] as const).includes(profile)) throw new Error("Unsupported resource profile");
     if (liveActivity.snapshot().status === "active") throw new Error("Wait for active indexing to finish before changing Boost mode");
     const current = activeRuntime(), rootPath = current.config.project.rootPath;
-    current.config.resourcePolicy = { ...(current.config.resourcePolicy ?? { maxWorkerMemoryMb: 256, indexingWorkerMemoryMb: 512, parserIdleMs: 3_000, activityEventsPerSecond: 12 }), profile };
+    current.config.resourcePolicy = { ...(current.config.resourcePolicy ?? { maxWorkerMemoryMb: 256, indexingWorkerMemoryMb: DEFAULT_INDEXING_WORKER_MEMORY_MB, parserIdleMs: 3_000, activityEventsPerSecond: 12 }), profile };
     await saveConfig(current.config); await openProject(rootPath, true); return { profile };
+  });
+  ipcMain.handle("context-fabric:set-worker-concurrency", async (_event, value: number) => {
+    if (liveActivity.snapshot().status === "active") throw new Error("Wait for active indexing to finish before changing parallel workers");
+    const concurrency = Math.floor(Number(value)); if (!Number.isFinite(concurrency) || concurrency < 1 || concurrency > MAX_WORKER_CONCURRENCY) throw new Error(`Parallel workers must be between 1 and ${MAX_WORKER_CONCURRENCY}`);
+    const current = activeRuntime(), rootPath = current.config.project.rootPath; current.config.workerConcurrency = concurrency; await saveConfig(current.config); await openProject(rootPath, true); return projectInfo();
   });
   ipcMain.handle("context-fabric:clear-all-data", async () => { const rootPath = activeRuntime().config.project.rootPath; try { await clearAllApplicationData(); } catch (error) { await openProject(rootPath); throw error; } setTimeout(() => { app.relaunch(); app.exit(0); }, 100); return { reset: true }; });
   ipcMain.handle("context-fabric:providers", () => activeRuntime().reasoning.list());
@@ -159,18 +219,17 @@ app.whenReady().then(async () => {
     const width = Number(cliValue("context-fabric-capture-width") ?? 1280), height = Number(cliValue("context-fabric-capture-height") ?? 720), win = new BrowserWindow({ show: false, width, height, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } });
     try { await win.loadURL(captureUrl); await new Promise(resolve => setTimeout(resolve, 500)); const image = await win.webContents.capturePage(); await writeFile(captureOutput, image.toPNG()); win.destroy(); app.quit(); } catch (error) { console.error(error); win.destroy(); app.exit(1); } return;
   }
-  credentialStore = new ElectronCredentialStore(credentialStorePath()); const rootPath = await chooseInitialRoot(); if (!rootPath) { app.quit(); return; } await openProject(rootPath); registerIpc(); dashboard = await createWindow();
+  credentialStore = new ElectronCredentialStore(credentialStorePath()); const rootPath = await chooseInitialRoot(); if (!rootPath) { app.quit(); return; } await openProject(rootPath); registerIpc(); dashboard = await createWindow(); createTray();
   if (process.env.CONTEXT_FABRIC_SMOKE === "1") setTimeout(() => { void dashboard!.webContents.executeJavaScript(`(async () => {
     document.querySelector('button[data-view="live"]')?.click();
-    await new Promise(resolve => setTimeout(resolve, 1_500));
-    return JSON.stringify({ views: document.querySelectorAll('.view').length, bridge: Object.keys(window.contextFabric || {}), settings: Boolean(document.querySelector('#reasoning-enabled')), reset: Boolean(document.querySelector('#clear-all-data')), storage: Boolean(document.querySelector('#project-data-dir') && document.querySelector('#choose-data-directory')), sources: Boolean(document.querySelector('#source-grid')), project: Boolean(document.querySelector('#project-root')), mcp: Boolean(document.querySelector('#mcp-http-url')), oauth: Boolean(document.querySelector('#oauth-provider-form')), live: Boolean(document.querySelector('#live-graph') && document.querySelector('#activity-feed')), boost: Boolean(document.querySelector('#live-boost[role="switch"]')), gpuGraph: Boolean(document.querySelector('#live-graph canvas')) && String(document.querySelector('#live-graph-status')?.textContent || '').startsWith('GPU') });
+    await new Promise(resolve => setTimeout(resolve, 5_000));
+    return JSON.stringify({ views: document.querySelectorAll('.view').length, bridge: Object.keys(window.contextFabric || {}), settings: Boolean(document.querySelector('#reasoning-enabled')), parallelism: Boolean(document.querySelector('#worker-concurrency') && document.querySelector('#save-worker-concurrency')), reset: Boolean(document.querySelector('#clear-all-data')), storage: Boolean(document.querySelector('#project-data-dir') && document.querySelector('#choose-data-directory')), sources: Boolean(document.querySelector('#source-grid')), project: Boolean(document.querySelector('#project-root')), mcp: Boolean(document.querySelector('#mcp-http-url')), oauth: Boolean(document.querySelector('#oauth-provider-form')), live: Boolean(document.querySelector('#live-graph') && document.querySelector('#activity-feed')), boost: Boolean(document.querySelector('#live-boost[role="switch"]')), customFrame: Boolean(document.querySelector('.window-frame') && document.querySelector('#window-minimize') && document.querySelector('#window-maximize') && document.querySelector('#window-close')), gpuGraph: Boolean(document.querySelector('#live-graph canvas')) && String(document.querySelector('#live-graph-status')?.textContent || '').startsWith('GPU') });
   })()`).then(raw => {
-    const state = JSON.parse(String(raw)) as { views: number; bridge: string[]; settings: boolean; reset: boolean; storage: boolean; sources: boolean; project: boolean; mcp: boolean; oauth: boolean; live: boolean; boost: boolean; gpuGraph: boolean };
-    const required = ["operations", "context", "rebuild", "clearAllData", "reasoningSettings", "project", "mcpStatus", "chooseWorkingDirectory", "chooseDataDirectory", "beginProviderLogin", "overview", "live", "liveGraphPage", "setResourceProfile", "onActivity"];
-    const ok = state.views === 9 && state.settings && state.reset && state.storage && state.sources && state.project && state.mcp && state.oauth && state.live && state.boost && state.gpuGraph && required.every(name => state.bridge.includes(name));
+    const state = JSON.parse(String(raw)) as { views: number; bridge: string[]; settings: boolean; parallelism: boolean; reset: boolean; storage: boolean; sources: boolean; project: boolean; mcp: boolean; oauth: boolean; live: boolean; boost: boolean; customFrame: boolean; gpuGraph: boolean };
+    const required = ["operations", "context", "rebuild", "clearAllData", "reasoningSettings", "project", "mcpStatus", "chooseWorkingDirectory", "chooseDataDirectory", "beginProviderLogin", "overview", "live", "liveGraphPage", "setResourceProfile", "setWorkerConcurrency", "onActivity", "windowControls"];
+    const ok = state.views === 9 && state.settings && state.parallelism && state.reset && state.storage && state.sources && state.project && state.mcp && state.oauth && state.live && state.boost && state.customFrame && state.gpuGraph && required.every(name => state.bridge.includes(name));
     if (!ok) { console.error("Dashboard smoke assertion failed", state); app.exit(1); } else app.quit();
   }, error => { console.error(error); app.exit(1); }); }, 750);
-  app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) void createWindow().then(win => { dashboard = win; }); });
+  app.on("activate", showDashboard);
 });
-app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
-app.on("before-quit", () => { desktopMcp.closeNow(); coordinator?.close(); runtime?.close(); });
+app.on("before-quit", () => { isQuitting = true; tray?.destroy(); tray = undefined; desktopMcp.closeNow(); coordinator?.close(); runtime?.close(); });

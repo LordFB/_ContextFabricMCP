@@ -13,9 +13,9 @@ export class PythonLanguagePlugin implements Plugin {
   private context?: PluginInitContext;
   async initialize(context: PluginInitContext): Promise<void> { this.context = context; }
   async start(): Promise<void> { const ctx = this.context; if (!ctx) throw new Error("Plugin was not initialized");
-    for await (const item of ctx.services.artifacts.scan({ extensions: [".py"] })) if (item.content) await this.extract(item, ctx); }
-  private async extract(item: PythonArtifact, ctx: PluginInitContext): Promise<void> {
-    const file = (await ctx.services.entities.forArtifact(item.artifact.id)).find(entity => entity.kind === "core:file"); if (!file) return;
+    const files = await ctx.services.entities.primaryByArtifact(["core:file"]);
+    for await (const item of ctx.services.artifacts.scan({ extensions: [".py"] })) { const file = files.get(item.artifact.id); if (item.content && file) await this.extract(item, file, ctx); } }
+  private async extract(item: PythonArtifact, file: EntityRef, ctx: PluginInitContext): Promise<void> {
     const moduleName = relative(item).replace(/\.py$/, "").replace(/\/__init__$/, "").replace(/\//g, "."), declarations: Declaration[] = [], classes: Declaration[] = [];
     const module = await ctx.services.emit.emitEntity({ kind: "core:module", name: moduleName.split(".").at(-1) ?? moduleName, qualifiedName: moduleName, identity: { strategy: "artifact-local", scope: relative(item), key: `python:module:${moduleName}` }, primaryArtifact: { artifactId: item.artifact.id, locator: { type: "generic", value: "Python module" } }, attributes: { language: "python" }, evidence: lineEvidence(item.artifact, 1, 1, "Python module"), confidence: 1 });
     await ctx.services.emit.emitRelationship({ type: "core:contains", source: { entityId: file.id }, target: { entityId: module.id }, status: "observed", evidence: lineEvidence(item.artifact, 1, 1, "File contains Python module"), confidence: 1 });

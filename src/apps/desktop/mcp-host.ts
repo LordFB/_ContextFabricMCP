@@ -45,14 +45,14 @@ export class DesktopMcpHost {
     this.server = undefined;
     this.current = { status: "stopped", host: "127.0.0.1" };
     if (!server) return;
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
   }
 
   closeNow(): void {
     const server = this.server;
     this.server = undefined;
     this.current = { status: "stopped", host: "127.0.0.1" };
-    server?.close();
+    if (server) { server.close(); server.closeAllConnections(); }
   }
 
   private listen(knowledge: KnowledgeApi, port: number): Promise<Server> {

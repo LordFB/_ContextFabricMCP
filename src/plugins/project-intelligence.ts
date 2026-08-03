@@ -1,10 +1,12 @@
 import path from "node:path";
 import type { Plugin, PluginInitContext } from "../core/plugin.js";
-import type { Artifact, EntityRef, Evidence, JsonObject } from "../shared/types.js";
+import type { Artifact, ClaimCandidate, Entity, EntityRef, Evidence, JsonObject } from "../shared/types.js";
 
 interface IndexedArtifact { artifact: Artifact; content?: string }
 interface PackageRecord { name: string; directory: string; ref: EntityRef; artifact: Artifact; manifest: PackageManifest }
 interface PackageManifest { name?: string; private?: boolean; workspaces?: string[] | { packages?: string[] }; dependencies?: Record<string, string>; devDependencies?: Record<string, string>; scripts?: Record<string, string> }
+interface ArchitectureConfig extends JsonObject { shardIndex?: number; shardCount?: number }
+const FRAMEWORK_EXTENSIONS = [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".prisma"];
 
 const TECHNOLOGIES: Array<{ match: (name: string) => boolean; name: string }> = [
   { match: name => name === "react", name: "React" },
@@ -16,7 +18,7 @@ const TECHNOLOGIES: Array<{ match: (name: string) => boolean; name: string }> = 
 ];
 
 function relativePath(item: IndexedArtifact): string { return String(item.artifact.metadata.relativePath ?? item.artifact.name ?? "").replace(/\\/g, "/"); }
-function evidence(artifact: Artifact, explanation: string): Evidence[] {
+function evidence(artifact: Pick<Artifact, "id">, explanation: string): Evidence[] {
   return [{ kind: "artifact", artifactFragment: { artifactId: artifact.id, locator: { type: "generic", value: "whole artifact" } }, explanation }];
 }
 function locationEvidence(artifact: Artifact, content: string, offset: number, explanation: string): Evidence[] {
@@ -37,17 +39,19 @@ function matchesWorkspace(parentDirectory: string, childDirectory: string, patte
 /** Evidence-backed M2 resolver/enricher. Static heuristics remain Claims, never Observations. */
 export class ProjectIntelligencePlugin implements Plugin {
   readonly manifest = {
-    id: "context.project-intelligence", name: "Project and Framework Intelligence", version: "0.1.0", apiVersion: "1",
+    id: "context.project-intelligence", name: "Project and Framework Intelligence", version: "0.1.3", apiVersion: "1",
     roles: ["resolver" as const, "enricher" as const], entrypoint: "dist/plugins/project-intelligence.js"
   };
   private context?: PluginInitContext;
   async initialize(context: PluginInitContext): Promise<void> { this.context = context; }
   async start(): Promise<void> {
     const ctx = this.context; if (!ctx) throw new Error("Plugin was not initialized");
-    const learnedRules = await ctx.services.rules.list();
-    const packages = await this.indexPackages(ctx);
-    await this.connectPackageTopology(packages, ctx);
-    for await (const item of ctx.services.artifacts.scan()) {
+    const learnedRules = await ctx.services.rules.list(), config = ctx.config as ArchitectureConfig, shardCount = Math.max(1, Math.floor(Number(config.shardCount) || 1)), shardIndex = Math.max(0, Math.min(shardCount - 1, Math.floor(Number(config.shardIndex) || 0)));
+    const packages = shardIndex === 0 ? await this.indexPackages(ctx) : [];
+    if (shardIndex === 0) await this.connectPackageTopology(packages, ctx);
+    // R-012 / TAS §117: do not hydrate every project blob for framework checks.
+    // Architecture roles below stream entities independently without N+1 artifact queries.
+    for await (const item of ctx.services.artifacts.scan({ extensions: FRAMEWORK_EXTENSIONS, shardIndex, shardCount, batchSize: 128 })) {
       if (!item.content) continue;
       const relative = relativePath(item);
       await this.indexReact(item, relative, ctx);
@@ -55,8 +59,13 @@ export class ProjectIntelligencePlugin implements Plugin {
       await this.indexPrisma(item, relative, ctx);
       await this.indexStorybook(item, relative, ctx);
       await this.indexTailwind(item, relative, ctx);
-      await this.inferArchitectureRoles(item, relative, ctx, learnedRules);
     }
+    let claims: ClaimCandidate[] = [];
+    for await (const entity of ctx.services.entities.scan({ shardIndex, shardCount, batchSize: 512 })) {
+      const claim = this.inferArchitectureRole(entity, learnedRules); if (claim) claims.push(claim);
+      if (claims.length >= 512) { await ctx.services.emit.emitBatch({ claims }); claims = []; }
+    }
+    if (claims.length) await ctx.services.emit.emitBatch({ claims });
   }
 
   private async indexPackages(ctx: PluginInitContext): Promise<PackageRecord[]> {
@@ -163,29 +172,25 @@ export class ProjectIntelligencePlugin implements Plugin {
       attributes: { configuredBy: relative }, evidence: evidence(item.artifact, "Tailwind configuration file"), confidence: 1 });
   }
 
-  private async inferArchitectureRoles(item: IndexedArtifact, relative: string, ctx: PluginInitContext, learnedRules: Array<Record<string, unknown>>): Promise<void> {
-    const entities = await ctx.services.entities.forArtifact(item.artifact.id);
+  private inferArchitectureRole(entity: Entity, learnedRules: Array<Record<string, unknown>>): ClaimCandidate | undefined {
+    if (!entity.primaryArtifactId) return;
+    const relative = entity.qualifiedName?.split("#", 1)[0] ?? "";
     const rules: Array<{ role: string; pattern: RegExp }> = [
       { role: "controller", pattern: /(?:controller|route|handler)/i }, { role: "service", pattern: /service/i },
       { role: "repository", pattern: /repositor/i }, { role: "gateway", pattern: /gateway|client/i },
       { role: "presentation", pattern: /component|view|page/i }, { role: "persistence", pattern: /model|schema|database/i },
       { role: "infrastructure", pattern: /infra|adapter/i }
     ];
-    for (const entity of entities) {
-      const learned = learnedRules.find(rule => rule.state === "verified" && typeof rule.matcher === "object" && rule.matcher && typeof (rule.matcher as { filenameSuffix?: unknown }).filenameSuffix === "string" && entity.name.endsWith(String((rule.matcher as { filenameSuffix: string }).filenameSuffix)));
-      if (learned) {
-        const role = String((learned.effect as { architectureRole?: string } | undefined)?.architectureRole ?? "unknown");
-        await ctx.services.emit.emitClaim({ claimType: "context.architecture:role", subject: { entityId: entity.id }, predicate: "has-role", object: role,
-          confidence: Number(learned.confidence ?? 0.9), sourceClass: "learned-rule", evidence: evidence(item.artifact, `Verified project rule ${String(learned.name)}`), metadata: { ruleId: String(learned.id), method: "verified-learned-rule" } });
-        continue;
-      }
-      const nameRule = rules.find(rule => rule.pattern.test(entity.name));
-      const pathRule = rules.find(rule => rule.pattern.test(relative));
-      const match = nameRule ?? pathRule; if (!match) continue;
-      const confidence = nameRule ? 0.9 : 0.72;
-      await ctx.services.emit.emitClaim({ claimType: "context.architecture:role", subject: { entityId: entity.id }, predicate: "has-role", object: match.role,
-        confidence, sourceClass: "derived", evidence: evidence(item.artifact, nameRule ? `Entity name matches ${match.role} convention` : `Source path matches ${match.role} convention`),
-        metadata: { method: nameRule ? "name-convention" : "path-convention", categoricalConfidence: nameRule ? "strong structural match" : "convention match" } });
+    const learned = learnedRules.find(rule => rule.state === "verified" && typeof rule.matcher === "object" && rule.matcher && typeof (rule.matcher as { filenameSuffix?: unknown }).filenameSuffix === "string" && entity.name.endsWith(String((rule.matcher as { filenameSuffix: string }).filenameSuffix)));
+    if (learned) {
+      const role = String((learned.effect as { architectureRole?: string } | undefined)?.architectureRole ?? "unknown");
+      return { claimType: "context.architecture:role", subject: { entityId: entity.id }, predicate: "has-role", object: role,
+        confidence: Number(learned.confidence ?? 0.9), sourceClass: "learned-rule", evidence: evidence({ id: entity.primaryArtifactId }, `Verified project rule ${String(learned.name)}`), metadata: { ruleId: String(learned.id), method: "verified-learned-rule" } };
     }
+    const nameRule = rules.find(rule => rule.pattern.test(entity.name)), pathRule = rules.find(rule => rule.pattern.test(relative)), match = nameRule ?? pathRule; if (!match) return;
+    const confidence = nameRule ? 0.9 : 0.72;
+    return { claimType: "context.architecture:role", subject: { entityId: entity.id }, predicate: "has-role", object: match.role,
+      confidence, sourceClass: "derived", evidence: evidence({ id: entity.primaryArtifactId }, nameRule ? `Entity name matches ${match.role} convention` : `Source path matches ${match.role} convention`),
+      metadata: { method: nameRule ? "name-convention" : "path-convention", categoricalConfidence: nameRule ? "strong structural match" : "convention match" } };
   }
 }

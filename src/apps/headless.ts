@@ -29,7 +29,7 @@ if (command === "mcp-stdio") {
   await synchronize(); const port = Number(argument ?? 7341); new McpServer(runtime.knowledge).listenHttp(port);
   console.log(JSON.stringify({ status: "ready", transport: "http", url: `http://127.0.0.1:${port}/mcp` }));
 } else if (command === "watch") {
-  console.log(JSON.stringify(await synchronize())); coordinator.filesystem.watch(() => { void synchronize().then(result => console.log(JSON.stringify(result))); });
+  console.log(JSON.stringify(await synchronize())); coordinator.filesystem.watch(() => { void synchronize().then(result => console.log(JSON.stringify(result))); }, { signalOnly: true });
 } else {
   try {
     if (command === "index") console.log(JSON.stringify(await synchronize(), null, 2));

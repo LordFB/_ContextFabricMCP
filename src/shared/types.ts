@@ -234,6 +234,8 @@ export interface CandidateBatch {
   observations?: ObservationCandidate[];
   entities?: EntityCandidate[];
   relationships?: RelationshipCandidate[];
+  claims?: ClaimCandidate[];
+  gaps?: KnowledgeGapCandidate[];
 }
 
 export interface ProjectDescriptor { id: ProjectId; name: string; rootPath: string }

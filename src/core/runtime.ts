@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { ContextFabricConfig } from "./config.js";
+import { effectiveWorkerConcurrency, type ContextFabricConfig } from "./config.js";
 import { JsonLogger, type Logger } from "./logger.js";
 import { PluginHost } from "./plugin.js";
 import { JobScheduler } from "./scheduler.js";
@@ -28,15 +28,17 @@ export class ContextFabricRuntime {
   readonly maintenance: MaintenanceService;
   readonly embeddings: EmbeddingService;
 
-  constructor(readonly config: ContextFabricConfig, logger: Logger = new JsonLogger(), credentialStore?: CredentialStore) {
+  constructor(readonly config: ContextFabricConfig, logger: Logger = new JsonLogger(), credentialStore?: CredentialStore, options: { recoverInterruptedWork?: boolean } = {}) {
     this.database = new KnowledgeDatabase(path.join(config.dataDir, "knowledge.sqlite"));
-    const recoveredAt = new Date().toISOString();
-    this.database.raw.prepare("UPDATE jobs SET status='failed',payload_json=?,updated_at=? WHERE status='running' AND plugin_id='core.indexing'")
-      .run(JSON.stringify({ error: "Previous isolated indexing worker stopped before completion" }), recoveredAt);
-    this.database.raw.prepare("UPDATE plugin_runs SET status='failed',completed_at=?,diagnostic=COALESCE(diagnostic,'Previous isolated indexing worker stopped before completion') WHERE status='running'")
-      .run(recoveredAt);
+    if (options.recoverInterruptedWork !== false) {
+      const recoveredAt = new Date().toISOString();
+      this.database.raw.prepare("UPDATE jobs SET status='failed',payload_json=?,updated_at=? WHERE status='running' AND plugin_id='core.indexing'")
+        .run(JSON.stringify({ error: "Previous isolated indexing worker stopped before completion" }), recoveredAt);
+      this.database.raw.prepare("UPDATE plugin_runs SET status='failed',completed_at=?,diagnostic=COALESCE(diagnostic,'Previous isolated indexing worker stopped before completion') WHERE status='running'")
+        .run(recoveredAt);
+    }
     this.blobs = new BlobStore(path.join(config.dataDir, "blobs"));
-    const profile = config.resourcePolicy?.profile ?? "shadow", effectiveConcurrency = profile === "shadow" ? Math.min(2, config.workerConcurrency) : config.workerConcurrency;
+    const effectiveConcurrency = effectiveWorkerConcurrency(config);
     this.scheduler = new JobScheduler(this.database, effectiveConcurrency);
     this.workers = new WorkerInfrastructure({ maxOldGenerationSizeMb: config.resourcePolicy?.maxWorkerMemoryMb ?? 256, timeoutMs: 30_000 });
     this.plugins = new PluginHost(this.database, this.blobs, config.project, logger);

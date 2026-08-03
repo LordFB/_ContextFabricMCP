@@ -20,14 +20,18 @@
   },
   "dependencies": {
     "@cosmos.gl/graph": "^3.4.0",
+    "@modelcontextprotocol/node": "^2.0.0",
+    "@modelcontextprotocol/server": "^2.0.0",
     "@types/pg": "^8.20.3",
     "pg": "^8.22.0",
     "pngjs": "^7.0.0",
     "typescript": "^5.8.0",
-    "yaml": "^2.8.0"
+    "yaml": "^2.8.0",
+    "zod": "^4.2.0"
   },
   "devDependencies": {
     "@electron/packager": "^20.0.4",
+    "@modelcontextprotocol/client": "^2.0.0",
     "@types/node": "^22.0.0",
     "@types/pngjs": "^6.0.5",
     "electron": "^43.2.0",

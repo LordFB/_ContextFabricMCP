@@ -1,6 +1,13 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("contextFabric", {
+  windowControls: {
+    minimize: () => ipcRenderer.invoke("context-fabric:window-minimize"),
+    toggleMaximize: () => ipcRenderer.invoke("context-fabric:window-toggle-maximize"),
+    close: () => ipcRenderer.invoke("context-fabric:window-close"),
+    isMaximized: () => ipcRenderer.invoke("context-fabric:window-is-maximized"),
+    onMaximizedChanged: callback => { const listener = (_event, maximized) => callback(Boolean(maximized)); ipcRenderer.on("context-fabric:window-maximized", listener); return () => ipcRenderer.removeListener("context-fabric:window-maximized", listener); }
+  },
   project: () => ipcRenderer.invoke("context-fabric:project"),
   mcpStatus: () => ipcRenderer.invoke("context-fabric:mcp-status"),
   chooseWorkingDirectory: () => ipcRenderer.invoke("context-fabric:choose-working-directory"),
@@ -24,6 +31,7 @@ contextBridge.exposeInMainWorld("contextFabric", {
   live: () => ipcRenderer.invoke("context-fabric:live"),
   liveGraphPage: before => ipcRenderer.invoke("context-fabric:live-graph-page", before),
   setResourceProfile: profile => ipcRenderer.invoke("context-fabric:set-resource-profile", profile),
+  setWorkerConcurrency: value => ipcRenderer.invoke("context-fabric:set-worker-concurrency", value),
   clearAllData: () => ipcRenderer.invoke("context-fabric:clear-all-data"),
   onActivity: callback => { const listener = (_event, activity) => callback(activity); ipcRenderer.on("context-fabric:activity", listener); return () => ipcRenderer.removeListener("context-fabric:activity", listener); },
   providers: () => ipcRenderer.invoke("context-fabric:providers"),
