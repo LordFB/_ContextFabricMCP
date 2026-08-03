@@ -114,8 +114,9 @@ SRS §21 orders M0 foundation, M1 filesystem/MCP, M2 topology, M3 sources,
 M4 identity, M5 design, M6 runtime, M7 context, M8 self-improvement, M9 optional
 AI, and M10 hardening. SRS §22 groups these as Useful, Connected, Deep, Adaptive.
 Acceptance scenarios are in SRS §25. `ImplementationStatus.md` reports M0–M10
-implemented and 32 tests passing; `RequirementCoverage.md` is the detailed audit.
-The current qualification gap is NFR-080 runtime evidence on native macOS/Linux.
+implemented and 49 tests passing; `RequirementCoverage.md` is the detailed audit.
+The current qualification gaps are the expanded current-revision NFR-010
+million-entity rerun and NFR-080 runtime evidence on native macOS/Linux.
 
 For graph UI work, current exit criteria are: preserve bounded Knowledge API
 reads, renderer responsiveness during indexing (NFR-005), million-scale project
@@ -132,5 +133,7 @@ architecture (NFR-010), incremental cost proportional to affected knowledge
 - “Bounded” is a product invariant, not merely a Context Pack size setting.
 - A library that can draw millions does not authorize an uncontrolled full graph
   transfer; page/delta delivery and curated working sets are still required.
-- `ImplementationStatus.md` is dated 2026-08-02 and may drift after new changes.
-- This workspace is not currently a Git repository; do not claim commit/CI state.
+- `ImplementationStatus.md` is dated 2026-08-03 and may drift after new changes.
+- This workspace contains `.git`, but some shells reject its ownership as unsafe;
+  use a command-scoped `safe.directory` override for read-only inspection and do
+  not claim commit/CI state without checking it.

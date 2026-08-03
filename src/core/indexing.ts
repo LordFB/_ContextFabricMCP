@@ -47,11 +47,11 @@ export class IndexingCoordinator {
     return this.operation("project-refresh", async operationId => {
       let filesystem: SyncResult = { discovered: 0, indexed: 0, unchanged: 0, deleted: 0, diagnostics: [] };
       if (this.runtime.config.projectSource?.enabled !== false) {
-        filesystem = await this.stage(operationId, "operation:filesystem-sync", () => this.filesystem.sync(this.runtime.config.projectSource?.ignore ?? []), result => result.discovered);
+        filesystem = await this.stage(operationId, "indexing:filesystem-sync", () => this.filesystem.sync(this.runtime.config.projectSource?.ignore ?? []), result => result.discovered);
         // The filesystem stage includes fingerprinting, parsing, extraction, and
         // persistence. Record discovery separately so dashboards do not label the
         // entire indexing duration as directory discovery.
-        this.metric(operationId, "discovery", filesystem.discovered, filesystem.timings?.discoveryMs ?? 0, "completed", { measuredWithin: "operation:filesystem-sync" });
+        this.metric(operationId, "discovery", filesystem.discovered, filesystem.timings?.discoveryMs ?? 0, "completed", { measuredWithin: "indexing:filesystem-sync" });
       }
       const dependencies = await this.stage(operationId, "discovery:dependencies", () => syncDependencySources(this.runtime, this.runtime.config, this.logger), results => results.reduce((sum, result) => sum + result.discovered, 0));
       const configured = await this.stage(operationId, "discovery:external", () => syncConfiguredSources(this.runtime, this.runtime.config, this.logger), results => results.reduce((sum, result) => sum + result.discovered, 0));

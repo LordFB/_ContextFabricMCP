@@ -8,6 +8,7 @@ import { JsonLogger } from "../core/logger.js";
 import { ContextFabricRuntime } from "../core/runtime.js";
 import { IndexingCoordinator } from "../core/indexing.js";
 import { FilesystemIndexer } from "../plugins/filesystem.js";
+import { IdleRefinementService } from "../core/idle-refinement.js";
 
 const temporary = () => mkdtemp(path.join(process.cwd(), ".test-context-fabric-live-"));
 async function cleanup(directory: string): Promise<void> {
@@ -169,9 +170,55 @@ test("shadow parser worker sleeps when idle and Live graph remains bounded", asy
     assert.equal(indexer.resourceState().parserWorkerActive, false, "parser worker should terminate after the idle window");
     const overview = await runtime.knowledge.overview(), graph = await runtime.knowledge.liveGraph(12);
     assert.ok(overview.counts.activeSources >= 1); assert.ok(graph.nodes.length <= 12); assert.ok(graph.edges.every(edge => graph.nodes.some(node => node.id === edge.sourceId) && graph.nodes.some(node => node.id === edge.targetId)));
-    assert.ok(graph.totals.nodes >= graph.nodes.length); assert.ok(graph.totals.edges >= graph.edges.length);
+    assert.ok(graph.totals); assert.ok(graph.totals.nodes >= graph.nodes.length); assert.ok(graph.totals.edges >= graph.edges.length);
     assert.equal(graph.hasMore, true); assert.ok(graph.cursor);
     const next = await runtime.knowledge.liveGraph(12, graph.cursor);
-    assert.ok(next.nodes.length <= 12); assert.notDeepEqual(next.cursor, graph.cursor); assert.ok(next.edges.every(edge => !graph.edges.some(first => first.id === edge.id)));
+    assert.ok(next.nodes.length <= 12); assert.equal(next.totals, undefined, "cursor pages must not recount the full graph"); assert.notDeepEqual(next.cursor, graph.cursor); assert.ok(next.edges.every(edge => !graph.edges.some(first => first.id === edge.id)));
   } finally { indexer.close(); runtime.close(); await cleanup(directory); }
+});
+
+test("Live graph cursor pages use bounded indexed work at project scale", async () => {
+  const directory = await temporary(), runtime = new ContextFabricRuntime({ project: { id: "live-scale", name: "Live Scale", rootPath: directory }, dataDir: path.join(directory, "data"), workerConcurrency: 1, pluginConfig: {} });
+  const db = runtime.database.raw, now = new Date().toISOString(), empty = "{}", evidence = "[]", producer = JSON.stringify({ pluginId: "context.live-scale", pluginVersion: "1", component: "fixture" });
+  try {
+    const insertEntity = db.prepare("INSERT INTO entities(id,project_id,kind,name,qualified_name,canonical_key,attributes_json,provenance_json,confidence,lifecycle,created_at,updated_at) VALUES (?,'live-scale','core:test',?,?,?,?,?,1,'active',?,?)");
+    const insertRelationship = db.prepare("INSERT INTO relationships(id,project_id,type,source_entity_id,target_entity_id,attributes_json,confidence,status,evidence_json,producer_json,created_at,updated_at) VALUES (?,'live-scale','core:depends-on',?,?,?,1,'observed',?,?,?,?)");
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (let index = 0; index < 25_000; index++) { const id = `entity-${index.toString().padStart(8, "0")}`; insertEntity.run(id, `symbol${index}`, `module#symbol${index}`, id, empty, evidence, now, now); }
+      for (let index = 0; index < 25_000; index++) insertRelationship.run(`relationship-${index.toString().padStart(8, "0")}`, `entity-${index.toString().padStart(8, "0")}`, `entity-${((index + 1) % 25_000).toString().padStart(8, "0")}`, empty, evidence, producer, now, now);
+      db.exec("COMMIT");
+    } catch (error) { db.exec("ROLLBACK"); throw error; }
+    const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT r.id FROM relationships r INDEXED BY idx_relationships_live_cursor
+      JOIN entities source ON source.id=r.source_entity_id AND source.lifecycle='active'
+      JOIN entities target ON target.id=r.target_entity_id AND target.lifecycle='active'
+      ORDER BY r.updated_at DESC,r.id DESC LIMIT 1025`).all().map(row => String(row.detail));
+    assert.ok(plan.some(detail => detail.includes("idx_relationships_live_cursor")), `Live graph cursor index missing: ${plan.join("; ")}`);
+    assert.ok(!plan.some(detail => detail.includes("TEMP B-TREE")), `Live graph page still sorts the full relation set: ${plan.join("; ")}`);
+    const first = await runtime.knowledge.liveGraph(512); assert.equal(first.totals?.nodes, 25_000); assert.equal(first.totals?.edges, 25_000); assert.ok(first.cursor);
+    let cursor: { updatedAt: string; id: string } | undefined = first.cursor, pages = 0; const started = performance.now();
+    while (cursor && pages < 20) { const page = await runtime.knowledge.liveGraph(512, cursor); assert.equal(page.totals, undefined); cursor = page.cursor; pages++; }
+    assert.equal(pages, 20); assert.ok(performance.now() - started < 1_500, "20 indexed Live graph cursor pages exceeded 1.5 seconds");
+  } finally { runtime.close(); await cleanup(directory); }
+});
+
+test("idle refinement adds bounded evidence-backed package containment and converges", async () => {
+  const directory = await temporary(), runtime = new ContextFabricRuntime({ project: { id: "idle-refine", name: "Idle Refine", rootPath: directory }, dataDir: path.join(directory, "data"), workerConcurrency: 1, pluginConfig: {} });
+  const db = runtime.database.raw, now = new Date().toISOString(), evidence = "[]";
+  try {
+    db.prepare("INSERT INTO artifacts(id,project_id,source_id,artifact_type,uri,name,metadata_json,discovered_at) VALUES ('artifact-module','idle-refine','source-files','core:text','file:///src/module.ts','module.ts',?,?)").run(JSON.stringify({ relativePath: "src/module.ts" }), now);
+    const insertEntity = db.prepare("INSERT INTO entities(id,project_id,kind,name,qualified_name,canonical_key,primary_artifact_id,attributes_json,provenance_json,confidence,lifecycle,created_at,updated_at) VALUES (?,'idle-refine',?,?,?,?,?,'{}',?,1,'active',?,?)");
+    insertEntity.run("package-src", "core:package", "src", "src", "src", null, evidence, now, now);
+    for (let index = 0; index < 3; index++) insertEntity.run(`function-${index}`, "core:function", `function${index}`, `src/module#function${index}`, `function${index}`, "artifact-module", evidence, now, now);
+    const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT id FROM entities WHERE project_id='idle-refine' AND lifecycle='active' AND primary_artifact_id IS NOT NULL
+      AND kind NOT IN ('core:package','core:application','core:technology') ORDER BY updated_at DESC,id DESC LIMIT 24`).all().map(row => String(row.detail));
+    assert.ok(plan.some(detail => detail.includes("idx_entities_idle_refinement_cursor")), `idle refinement cursor index missing: ${plan.join("; ")}`);
+    const refinement = new IdleRefinementService(runtime.database, runtime.blobs, "idle-refine"), first = await refinement.refineOne(2), second = await refinement.refineOne(2);
+    assert.equal(first.examined, 2); assert.equal(first.changed, 2); assert.equal(first.converged, false);
+    assert.equal(second.examined, 1); assert.equal(second.changed, 1); assert.equal(second.converged, true);
+    const rows = db.prepare("SELECT status,confidence,evidence_json,producer_json FROM relationships WHERE type='core:contains'").all(); assert.equal(rows.length, 3);
+    assert.ok(rows.every(row => row.status === "inferred" && Number(row.confidence) === .98 && JSON.parse(String(row.evidence_json)).length === 1 && JSON.parse(String(row.producer_json)).pluginId === "core.idle-refinement"));
+    assert.equal((await refinement.refineOne()).changed, 0, "converged idle work must not recursively create more work");
+    const resumed = new IdleRefinementService(runtime.database, runtime.blobs, "idle-refine"); assert.equal((await resumed.refineOne()).examined, 0, "restart must retain convergence instead of rescanning the entity graph");
+  } finally { runtime.close(); await cleanup(directory); }
 });

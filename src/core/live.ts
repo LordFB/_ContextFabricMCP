@@ -1,6 +1,6 @@
 import { randomId } from "./ids.js";
 
-export type IndexActivityStage = "operation" | "discovery" | "fingerprint" | "parsing" | "extraction" | "resolution" | "enrichment" | "persistence";
+export type IndexActivityStage = "operation" | "indexing" | "discovery" | "fingerprint" | "parsing" | "extraction" | "resolution" | "enrichment" | "persistence";
 export interface IndexActivity {
   id: string;
   at: string;

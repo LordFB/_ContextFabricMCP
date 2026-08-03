@@ -238,6 +238,24 @@ const migrations: Migration[] = [{
       subject_key=json_extract(record_json, '$.subject');
     CREATE INDEX idx_claim_identity ON claims(project_id, claim_type, predicate, subject_key);
   `
+}, {
+  version: 16,
+  name: "bounded live graph and idle refinement",
+  sql: `
+    CREATE INDEX idx_relationships_live_cursor ON relationships(updated_at DESC, id DESC);
+    CREATE INDEX idx_entities_lifecycle_updated ON entities(lifecycle, updated_at DESC, id DESC);
+    CREATE INDEX idx_entities_idle_refinement_cursor ON entities(project_id, updated_at DESC, id DESC)
+      WHERE lifecycle='active' AND primary_artifact_id IS NOT NULL AND kind NOT IN ('core:package','core:application','core:technology');
+    CREATE TABLE idle_refinement_state (
+      project_id TEXT NOT NULL,
+      task TEXT NOT NULL,
+      cursor_updated_at TEXT,
+      cursor_id TEXT,
+      converged INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY(project_id, task)
+    );
+  `
 }];
 
 export function migrate(db: DatabaseSync): void {

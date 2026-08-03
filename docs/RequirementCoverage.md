@@ -1,6 +1,6 @@
 # Requirement Coverage
 
-Audit date: 2026-08-02. The SRS is authoritative; this matrix records the
+Audit date: 2026-08-03. The SRS is authoritative; this matrix records the
 implementation and executable evidence for every FR/NFR identifier. `Verified`
 means local automated or benchmark evidence exists. `Qualified` means the code
 and CI coverage exist, but this Windows host cannot supply the final external
@@ -153,10 +153,10 @@ platform evidence.
 | NFR-002 | Verified | p95 gate in tests and full-scale benchmark. |
 | NFR-003 | Verified | Full-scale graph p95 benchmark. |
 | NFR-004 | Verified | Deterministic Context Pack p95 in full-scale benchmark. |
-| NFR-005 | Verified | Background coordinator test proves caller event loop continues. |
+| NFR-005 | Verified | Background coordinator test proves caller event loop continues; Live graph reads use bounded keyset pages and idle refinement pauses for foreground work. |
 | NFR-006 | Verified | Configurable bounded concurrency/resource limits. |
-| NFR-010 | Verified | 250k artifacts, 1m entities, 1m relations, 3 sources benchmark. |
-| NFR-011 | Verified | Single-record update timing and source-scoped invalidation. |
+| NFR-010 | Qualified | Prior core benchmark passed 250k artifacts, 1m entities, and 1m relations; current graph/idle paths pass at 100k artifacts/entities/relations, while the combined current-revision million tier needs a longer phase-separated rerun. |
+| NFR-011 | Verified | Single-record update timing, source-scoped invalidation, keyset graph cursors, and durable bounded idle-refinement cursors. |
 | NFR-012 | Verified | Database/index bytes in shared operations view. |
 | NFR-020 | Verified | Restart persistence test. |
 | NFR-021 | Verified | Core transactions, batched ingest, WAL. |
@@ -165,7 +165,7 @@ platform evidence.
 | NFR-024 | Verified | Cached snapshots remain usable when external sources fail. |
 | NFR-030 | Verified | Versioned plugin-first provider/extractor/resolver/enricher roles. |
 | NFR-031 | Verified | Manifest/API compatibility validation. |
-| NFR-032 | Verified | Controlled migrations through v14 and persisted-state migration tests. |
+| NFR-032 | Verified | Controlled migrations through v16 and persisted-state migration tests. |
 | NFR-033 | Verified | Synthetic/source/language/database/runtime/design/reasoning fixtures. |
 | NFR-034 | Verified | Incremental-versus-full entity/relationship snapshot equivalence test. |
 | NFR-040 | Verified | Structured JSON logger with scoped context. |
@@ -196,9 +196,14 @@ platform evidence.
 - `src/tests/foundation.test.ts` contains direct tests for milestones, invariants,
   AS-001 through AS-010, source controls, optional embeddings, PostgreSQL/Python,
   background orchestration, and multi-source provenance.
+- `npm run benchmark:scale -- 100000 100000 100000` qualifies the current Live
+  and idle-refinement paths: first page 96.004 ms, cursor-page p95 39.875 ms,
+  first refinement 140.610 ms, and steady refinement p95 1.060 ms.
 - `npm run benchmark:scale -- 250000 1000000 1000000` is the NFR-010 reference
-  qualification and reports graph/search/context p95, RSS, database bytes, WAL,
-  and integrity.
+  qualification for the prior core storage/query path and reports
+  graph/search/context p95, RSS, database bytes, WAL, and integrity. The expanded
+  current-revision combined million tier remains pending after its four-minute
+  end-to-end run timed out before the benchmark emitted phase results.
 - `npm run package:matrix` verifies Windows/Linux/macOS x64 package structure,
   executable formats, application contents, and macOS bundle metadata. Its
   manifest distinguishes native Packager output from the unsigned Windows-host

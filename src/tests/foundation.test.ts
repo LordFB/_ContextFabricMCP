@@ -74,7 +74,7 @@ test("synthetic plugin proposes knowledge that core persists across restart", as
 
     const second = new ContextFabricRuntime(config);
     assert.equal((await second.knowledge.search({ text: "Foundation" })).items.filter(item => item.kind === "core:documentation").length, 1);
-    assert.equal(Number(second.database.raw.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get()?.count), 15);
+    assert.equal(Number(second.database.raw.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get()?.count), 16);
     second.close();
   } finally { await cleanup(dir); }
 });
@@ -236,7 +236,7 @@ test("Milestone 2 topology and framework intelligence answers every exit questio
     const contains = view.relationships.filter(item => item.type === "core:contains");
     assert.ok(contains.some(item => item.source_entity_id === packageIds.get("acme") && item.target_entity_id === packageIds.get("@acme/web")));
     assert.ok(!contains.some(item => item.source_entity_id === packageIds.get("acme") && item.target_entity_id === packageIds.get("unscoped-tool")), "undeclared nested package must not be assigned to workspace");
-    assert.ok(view.relationships.some(item => item.type === "core:depends-on" && item.source_entity_id === packageIds.get("@acme/web") && item.target_entity_id === packageIds.get("@acme/domain")));
+    assert.ok(view.relationships.some(item => item.type === "core:depends-on" && item.source_entity_id === packageIds.get("@acme/web") && item.target_entity_id === packageIds.get("@acme/domain")), JSON.stringify({ packageIds: [...packageIds], dependsOn: view.relationships.filter(item => item.type === "core:depends-on") }));
     assert.ok(view.relationships.some(item => item.type === "context.typescript:resolves-import-to"), "deep resolver must connect imported project files");
     assert.ok(view.relationships.some(item => item.type === "core:may-call" && item.status === "inferred"), "deep resolver must label compiler-resolved call edges as probable");
   } finally { indexer.close(); runtime.close(); await cleanup(dir); }
@@ -696,10 +696,10 @@ test("Milestone 10 hardens scale, cleanup, workers, migrations, and concurrent h
     const incompatible: Plugin = { manifest: { id: "context.incompatible", name: "Incompatible", version: "1", apiVersion: "2", roles: ["extractor"], entrypoint: "fixture" } }; await assert.rejects(() => runtime.plugins.run(incompatible), /Unsupported plugin API version/);
     server = new McpServer(runtime.knowledge).listenHttp(0); await once(server, "listening"); const address = server.address(); assert.ok(address && typeof address !== "string");
     const responses = await Promise.all(Array.from({ length: 32 }, (_, index) => fetch(`http://127.0.0.1:${address.port}/mcp`, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: index, method: "tools/call", params: { name: "search", arguments: { query: `largeSymbol${index}` } } }) }))); assert.ok(responses.every(response => response.status === 200));
-    await runtime.blobs.put(new TextEncoder().encode("orphan blob"), "text/plain"); await rm(path.join(sourceDir, "large-249.ts")); await indexer.sync(); const cleanupResult = await runtime.maintenance.compact(); assert.ok(cleanupResult.deletedArtifacts >= 1); assert.ok(cleanupResult.removedBlobs >= 1); assert.equal(runtime.maintenance.integrity().ok, true); const diagnostics = runtime.maintenance.diagnostics(); assert.equal(diagnostics.journalMode, "wal"); assert.equal(diagnostics.schemaVersion, 15);
+    await runtime.blobs.put(new TextEncoder().encode("orphan blob"), "text/plain"); await rm(path.join(sourceDir, "large-249.ts")); await indexer.sync(); const cleanupResult = await runtime.maintenance.compact(); assert.ok(cleanupResult.deletedArtifacts >= 1); assert.ok(cleanupResult.removedBlobs >= 1); assert.equal(runtime.maintenance.integrity().ok, true); const diagnostics = runtime.maintenance.diagnostics(); assert.equal(diagnostics.journalMode, "wal"); assert.equal(diagnostics.schemaVersion, 16);
   } finally { if (server) await new Promise<void>(resolve => server!.close(() => resolve())); indexer.close(); runtime.close(); await cleanup(dir); }
 
-  const corrupt = await fixture(); await mkdir(path.dirname(path.join(corrupt.config.dataDir, "knowledge.sqlite")), { recursive: true }); await writeFile(path.join(corrupt.config.dataDir, "knowledge.sqlite"), "this is not sqlite"); const recovered = new ContextFabricRuntime(corrupt.config); try { assert.ok(recovered.database.recoveredFrom); assert.equal(recovered.maintenance.integrity().ok, true); assert.equal(Number(recovered.database.raw.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()?.version), 15); } finally { recovered.close(); await cleanup(corrupt.dir); }
+  const corrupt = await fixture(); await mkdir(path.dirname(path.join(corrupt.config.dataDir, "knowledge.sqlite")), { recursive: true }); await writeFile(path.join(corrupt.config.dataDir, "knowledge.sqlite"), "this is not sqlite"); const recovered = new ContextFabricRuntime(corrupt.config); try { assert.ok(recovered.database.recoveredFrom); assert.equal(recovered.maintenance.integrity().ok, true); assert.equal(Number(recovered.database.raw.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()?.version), 16); } finally { recovered.close(); await cleanup(corrupt.dir); }
 });
 
 test("acceptance audit preserves unknown text, signals stale evidence, and exposes entity resources", async () => {

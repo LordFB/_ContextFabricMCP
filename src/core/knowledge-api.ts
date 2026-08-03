@@ -32,7 +32,7 @@ export interface LiveGraphCursor { updatedAt: string; id: string }
 export interface LiveGraphView {
   nodes: Array<{ id: string; kind: string; name: string }>;
   edges: Array<{ id: string; type: string; sourceId: string; targetId: string; status: string; confidence: number }>;
-  cursor?: LiveGraphCursor; hasMore: boolean; totals: { nodes: number; edges: number };
+  cursor?: LiveGraphCursor; hasMore: boolean; totals?: { nodes: number; edges: number };
 }
 
 export interface KnowledgeApi {
@@ -78,11 +78,11 @@ export class SqliteKnowledgeApi implements KnowledgeApi {
     // successive pages into its disposable GPU projection without changing the
     // canonical graph or asking SQLite for an uncontrolled full dump.
     const bounded = Math.max(12, Math.min(limit, 1_000)), scanLimit = bounded * 2;
-    const where = before ? "WHERE (r.updated_at < ? OR (r.updated_at = ? AND r.id < ?))" : "";
-    const parameters = before ? [before.updatedAt, before.updatedAt, before.id, scanLimit + 1] : [scanLimit + 1];
+    const where = before ? "WHERE (r.updated_at,r.id) < (?,?)" : "";
+    const parameters = before ? [before.updatedAt, before.id, scanLimit + 1] : [scanLimit + 1];
     const fetched = this.db.raw.prepare(`SELECT r.id,r.type,r.source_entity_id,r.target_entity_id,r.status,r.confidence,r.updated_at,
       source.name AS source_name,source.kind AS source_kind,target.name AS target_name,target.kind AS target_kind
-      FROM relationships r JOIN entities source ON source.id=r.source_entity_id AND source.lifecycle='active' JOIN entities target ON target.id=r.target_entity_id AND target.lifecycle='active'
+      FROM relationships r INDEXED BY idx_relationships_live_cursor JOIN entities source ON source.id=r.source_entity_id AND source.lifecycle='active' JOIN entities target ON target.id=r.target_entity_id AND target.lifecycle='active'
       ${where} ORDER BY r.updated_at DESC,r.id DESC LIMIT ?`).all(...parameters), rows = fetched.slice(0, scanLimit), nodes = new Map<string, { id: string; kind: string; name: string }>(), edges: LiveGraphView["edges"] = [];
     for (const row of rows) {
       const sourceId = String(row.source_entity_id), targetId = String(row.target_entity_id), needed = Number(!nodes.has(sourceId)) + Number(!nodes.has(targetId));
@@ -91,11 +91,15 @@ export class SqliteKnowledgeApi implements KnowledgeApi {
       edges.push({ id: String(row.id), type: String(row.type), sourceId, targetId, status: String(row.status), confidence: Number(row.confidence) });
     }
     if (!before && nodes.size < bounded) for (const row of this.db.raw.prepare("SELECT id,kind,name FROM entities WHERE lifecycle='active' ORDER BY updated_at DESC LIMIT ?").all(bounded)) { nodes.set(String(row.id), { id: String(row.id), kind: String(row.kind), name: String(row.name) }); if (nodes.size >= bounded) break; }
-    const last = rows.at(-1), totals = {
+    const last = rows.at(-1);
+    // Totals describe the projection snapshot, so only the first page computes
+    // them. Recounting the canonical graph for every cursor page turns bounded
+    // progressive rendering into O(pages * graph-size) work (R-014, TAS §117).
+    const totals = before ? undefined : {
       nodes: Number(this.db.raw.prepare("SELECT COUNT(*) AS count FROM entities WHERE lifecycle='active'").get()?.count ?? 0),
       edges: Number(this.db.raw.prepare("SELECT COUNT(*) AS count FROM relationships").get()?.count ?? 0)
     };
-    return { nodes: [...nodes.values()], edges, ...(last ? { cursor: { updatedAt: String(last.updated_at), id: String(last.id) } } : {}), hasMore: fetched.length > scanLimit, totals };
+    return { nodes: [...nodes.values()], edges, ...(last ? { cursor: { updatedAt: String(last.updated_at), id: String(last.id) } } : {}), hasMore: fetched.length > scanLimit, ...(totals ? { totals } : {}) };
   }
   async inspect(entity: { id: string }): Promise<EntityInspection> {
     const row = this.db.raw.prepare("SELECT * FROM entities WHERE id=?").get(entity.id);
@@ -142,9 +146,18 @@ export class SqliteKnowledgeApi implements KnowledgeApi {
   }
   async architecture(): Promise<ProjectView> {
     const entities = (kind: string) => this.db.raw.prepare("SELECT id, kind, name, qualified_name, attributes_json, confidence FROM entities WHERE kind=? AND lifecycle='active' ORDER BY name LIMIT 1000").all(kind).map(row => ({ ...row, attributes: JSON.parse(String(row.attributes_json)) }));
-    const relationships = this.db.raw.prepare("SELECT id, type, source_entity_id, target_entity_id, confidence, status, evidence_json FROM relationships ORDER BY type LIMIT 5000").all().map(row => ({ ...row, evidence: JSON.parse(String(row.evidence_json)) }));
+    // Multiple extractors may preserve distinct package identities for the same
+    // manifest. The architecture projection prefers the topology producer's
+    // representative without merging or deleting canonical entities.
+    const packages = this.db.raw.prepare(`SELECT id,kind,name,qualified_name,attributes_json,confidence FROM (
+      SELECT id,kind,name,qualified_name,attributes_json,confidence,
+        ROW_NUMBER() OVER (PARTITION BY name ORDER BY CASE WHEN provenance_json LIKE '%context.project-intelligence%' THEN 0 ELSE 1 END,id) AS projection_rank
+      FROM entities WHERE kind='core:package' AND lifecycle='active'
+    ) WHERE projection_rank=1 ORDER BY name LIMIT 1000`).all().map(row => ({ ...row, attributes: JSON.parse(String(row.attributes_json)) }));
+    const relationships = this.db.raw.prepare(`SELECT id, type, source_entity_id, target_entity_id, confidence, status, evidence_json FROM relationships
+      ORDER BY CASE WHEN type IN ('core:contains','core:depends-on','core:uses') THEN 0 ELSE 1 END,type,id LIMIT 5000`).all().map(row => ({ ...row, evidence: JSON.parse(String(row.evidence_json)) }));
     const claims = this.db.raw.prepare("SELECT record_json FROM claims ORDER BY id LIMIT 5000").all().map(row => JSON.parse(String(row.record_json)) as Record<string, unknown>);
-    return { packages: entities("core:package"), applications: entities("core:application"), technologies: entities("core:technology"), routes: [...entities("core:route"), ...entities("core:endpoint")],
+    return { packages, applications: entities("core:application"), technologies: entities("core:technology"), routes: [...entities("core:route"), ...entities("core:endpoint")],
       components: entities("core:component"), dataModels: [...entities("prisma:model"), ...entities("core:table")], relationships, claims };
   }
   async sources(): Promise<SourceHealth[]> {

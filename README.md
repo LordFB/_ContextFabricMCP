@@ -50,12 +50,14 @@ different drive; Context Fabric uses a dedicated per-project subdirectory and
 migrates existing data before reopening the project.
 
 The desktop **Live** view streams bounded, real indexing lifecycle events, including an in-place files-scanned count during project discovery, and a
-clickable recent-connection graph without polling or simulated activity. Its
-bundled GPU engine can render million-scale graphs, while Context Fabric keeps
-the richer labeled interactive working set to 100,000 nodes and 200,000 edges;
-the full graph remains available through bounded Knowledge API pages. Uploads
-are coalesced so progressive backfill does not repeatedly duplicate the entire
-working set. The
+clickable recent-connection graph without simulated activity. Startup explicitly
+reports whether the system is starting, indexing, refining, idle, or in error.
+Context Fabric keeps the labeled interactive graph to 12,000 nodes and 24,000
+edges; additional history remains available through keyset-paginated Knowledge
+API pages. GPU buffers are reused and progressive pages update only changed
+nodes and edges. During genuine idle time, small deterministic refinement batches
+add evidence-backed containment connections, persist their cursor, converge, and
+pause whenever foreground indexing begins. The
 default `shadow` resource policy lazy-starts the TypeScript parser, releases it
 after three idle seconds, caps background worker memory, limits foreground
 concurrency, and lazy-loads heavyweight dashboard projections. Hot per-file
