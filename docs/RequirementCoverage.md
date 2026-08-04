@@ -144,7 +144,7 @@ platform evidence.
 | ID | Status | Implementation evidence |
 |---|---|---|
 | NFR-E01 | Verified | Renderer has no indexing/source access; main/core boundary. |
-| NFR-E02 | Verified | Parser workers plus full indexing/enrichment worker orchestration. |
+| NFR-E02 | Verified | Parser workers plus full indexing/enrichment orchestration and isolated dependency/configured-source workers joined before derivation. |
 | NFR-E03 | Verified | Sandboxed/context-isolated `.cjs` bridge; GUI assertion smoke. |
 | NFR-E04 | Verified | Worker errors are isolated/terminated and persisted as failed operations. |
 | NFR-E05 | Verified | Headless watch/MCP services run independently of dashboard interaction; closing the desktop dashboard hides it to the system tray while indexing and MCP continue. |
@@ -154,7 +154,7 @@ platform evidence.
 | NFR-003 | Verified | Full-scale graph p95 benchmark. |
 | NFR-004 | Verified | Deterministic Context Pack p95 in full-scale benchmark. |
 | NFR-005 | Verified | Background coordinator test proves caller event loop continues; Live graph reads use bounded keyset pages and idle refinement pauses for foreground work. |
-| NFR-006 | Verified | Configurable bounded concurrency/resource limits. |
+| NFR-006 | Verified | Configurable bounded concurrency/resource limits, including 512 MiB dependency and 256 MiB external-source side lanes. |
 | NFR-010 | Qualified | Prior core benchmark passed 250k artifacts, 1m entities, and 1m relations; current graph/idle paths pass at 100k artifacts/entities/relations, while the combined current-revision million tier needs a longer phase-separated rerun. |
 | NFR-011 | Verified | Single-record update timing, source-scoped invalidation, keyset graph cursors, and durable bounded idle-refinement cursors. |
 | NFR-012 | Verified | Database/index bytes in shared operations view. |

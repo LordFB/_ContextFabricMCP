@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -9,12 +10,29 @@ import { ContextFabricRuntime } from "../core/runtime.js";
 import { IndexingCoordinator } from "../core/indexing.js";
 import { FilesystemIndexer } from "../plugins/filesystem.js";
 import { IdleRefinementService } from "../core/idle-refinement.js";
+import { radialSpawnPosition } from "../apps/desktop/radial-spawn.js";
+import { GrowableGraphBuffers } from "../apps/desktop/graph-buffers.js";
 
 const temporary = () => mkdtemp(path.join(process.cwd(), ".test-context-fabric-live-"));
 async function cleanup(directory: string): Promise<void> {
   try { await rm(directory, { recursive: true, force: true }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "EBUSY") throw error; }
 }
+
+test("new graph nodes spawn around one full radial turn by incrementing index", () => {
+  const positions = Array.from({ length: 4 }, (_value, index) => radialSpawnPosition(index, 4, 100));
+  const rounded = positions.map(([x, y]) => [Math.round(x), Math.round(y)]);
+  assert.deepEqual(rounded, [[100, 0], [0, 100], [-100, 0], [0, -100]]);
+  assert.deepEqual(radialSpawnPosition(0, 0, 100), [100, 0], "an unknown/empty total must retain a finite spawn position");
+});
+
+test("Live graph buffers grow beyond the former working-set cap without losing data", () => {
+  const buffers = new GrowableGraphBuffers(16, 16);
+  buffers.positions[0] = 42; buffers.links[0] = 7; buffers.degrees[0] = 3;
+  buffers.ensurePoints(266_565); buffers.ensureLinks(400_000);
+  assert.ok(buffers.pointCapacity >= 266_565); assert.ok(buffers.linkCapacity >= 400_000);
+  assert.equal(buffers.positions[0], 42); assert.equal(buffers.links[0], 7); assert.equal(buffers.degrees[0], 3);
+});
 
 test("live activity stays bounded and reports real coalesced work", () => {
   const delivered: IndexActivityInput[] = [], sink = new ThrottledActivitySink(activity => delivered.push(activity), 10_000);
@@ -47,6 +65,9 @@ test("live activity stays bounded and reports real coalesced work", () => {
   assert.deepEqual(buffer.snapshot().activities.map(item => item.label), ["design", "refresh"], "heartbeats update rows without changing their stable positions");
   buffer.record({ operationId: "second", stage: "operation", action: "completed", label: "refresh" });
   assert.equal(buffer.snapshot().status, "idle"); assert.equal(buffer.snapshot().activities.length, 0);
+
+  buffer.record({ operationId: "third", stage: "indexing", action: "checking", label: "indexing:filesystem-sync", progress: { current: 25, total: 100, unit: "files" } });
+  assert.deepEqual(buffer.snapshot().activities[0]?.progress, { current: 25, total: 100, unit: "files" }, "structured progress survives activity buffering");
 });
 
 test("project discovery obeys its configured hard file ceiling", async () => {
@@ -78,10 +99,59 @@ test("long indexing stages emit useful bounded heartbeat status", async () => {
   const directory = await temporary(), config: ContextFabricConfig = { project: { id: "heartbeat", name: "Heartbeat", rootPath: directory }, dataDir: path.join(directory, ".context-fabric", "data"), workerConcurrency: 1, pluginConfig: {}, projectSource: { enabled: false } };
   const runtime = new ContextFabricRuntime(config), activities: IndexActivityInput[] = [], coordinator = new IndexingCoordinator(runtime, directory, new JsonLogger(() => undefined), activity => activities.push(activity));
   try {
-    const stage = coordinator as unknown as { stage<T>(operationId: string, label: string, work: () => Promise<T>, count: (result: T) => number, progress: { current(): number; unit: string }): Promise<T> };
+    const stage = coordinator as unknown as { stage<T>(operationId: string, label: string, work: () => Promise<T>, count: (result: T) => number, progress: { current(): number; total?(): number | undefined; unit: string }): Promise<T> };
     await stage.stage("heartbeat-operation", "enrichment:heartbeat", async () => { await new Promise(resolve => setTimeout(resolve, 1_100)); return 7; }, result => result, { current: () => 7, unit: "claims" });
     const heartbeat = activities.find(activity => activity.action === "checking" && activity.label === "enrichment:heartbeat");
-    assert.ok(heartbeat); assert.match(String(heartbeat.detail), /7 claims total/); assert.match(String(heartbeat.detail), /elapsed/); assert.match(String(heartbeat.detail), /MiB RSS/); assert.match(String(heartbeat.detail), /MiB heap/);
+    assert.ok(heartbeat); assert.match(String(heartbeat.detail), /7 claims total/); assert.match(String(heartbeat.detail), /elapsed/); assert.match(String(heartbeat.detail), /MiB RSS/); assert.match(String(heartbeat.detail), /MiB heap/); assert.deepEqual(heartbeat.progress, { current: 7, unit: "claims" }, "output-count progress must remain structured even when completion cannot be calculated");
+  } finally { coordinator.close(); runtime.close(); await cleanup(directory); }
+});
+
+test("filesystem, dependency, and configured source stages overlap before derivation", async () => {
+  const directory = await temporary(), dependency = path.join(directory, "dependency"); await mkdir(dependency);
+  const config: ContextFabricConfig = {
+    project: { id: "parallel-sources", name: "Parallel sources", rootPath: directory }, dataDir: path.join(directory, ".context-fabric", "data"), workerConcurrency: 2, pluginConfig: {},
+    projectSource: { enabled: true }, dependencySources: [{ id: "dep", path: dependency, enabled: true }],
+    sources: [{ id: "remote", type: "http", name: "Remote", enabled: true, config: { url: "https://example.invalid" } }]
+  };
+  const runtime = new ContextFabricRuntime(config), active = new Set<string>(); let maxActive = 0;
+  const enter = (name: string): void => { active.add(name); maxActive = Math.max(maxActive, active.size); };
+  const leave = (name: string): void => { active.delete(name); };
+  const coordinator = new IndexingCoordinator(runtime, directory, new JsonLogger(() => undefined), undefined, { sourceWorkerFactory: task => {
+    const worker = new EventEmitter(); enter(task);
+    setTimeout(() => {
+      const result = task === "dependencies"
+        ? [{ discovered: 1, indexed: 0, unchanged: 1, deleted: 0, diagnostics: [] }]
+        : [{ sourceId: "remote", discovered: 1, fetched: 0, unchanged: 1, deleted: 0, failed: 0, status: "ready" }];
+      worker.emit("message", { ok: true, result }); leave(task); worker.emit("exit", 0);
+    }, 60);
+    return worker;
+  } });
+  const filesystem = coordinator.filesystem as unknown as { sync(ignore?: string[]): Promise<{ discovered: number; indexed: number; unchanged: number; deleted: number; diagnostics: string[] }> };
+  filesystem.sync = async () => { enter("filesystem"); await new Promise(resolve => setTimeout(resolve, 60)); leave("filesystem"); return { discovered: 1, indexed: 0, unchanged: 1, deleted: 0, diagnostics: [] }; };
+  (coordinator as unknown as { derivationsCurrent(): boolean }).derivationsCurrent = () => true;
+  try {
+    const result = await coordinator.sync();
+    assert.equal(maxActive, 3, "all three bounded source lanes should overlap");
+    assert.equal(result.dependencySources, 1); assert.equal(result.configuredSources, 1);
+  } finally { coordinator.close(); runtime.close(); await cleanup(directory); }
+});
+
+test("a failed parallel source lane drains filesystem work before the operation fails", async () => {
+  const directory = await temporary(), dependency = path.join(directory, "dependency"); await mkdir(dependency);
+  const config: ContextFabricConfig = {
+    project: { id: "parallel-source-failure", name: "Parallel source failure", rootPath: directory }, dataDir: path.join(directory, ".context-fabric", "data"), workerConcurrency: 2, pluginConfig: {},
+    projectSource: { enabled: true }, dependencySources: [{ id: "dep", path: dependency, enabled: true }]
+  };
+  const runtime = new ContextFabricRuntime(config); let filesystemFinished = false;
+  const coordinator = new IndexingCoordinator(runtime, directory, new JsonLogger(() => undefined), undefined, { sourceWorkerFactory: () => {
+    const worker = new EventEmitter(); setTimeout(() => { worker.emit("message", { ok: false, error: "dependency lane failed" }); worker.emit("exit", 0); }, 10); return worker;
+  } });
+  const filesystem = coordinator.filesystem as unknown as { sync(ignore?: string[]): Promise<{ discovered: number; indexed: number; unchanged: number; deleted: number; diagnostics: string[] }> };
+  filesystem.sync = async () => { await new Promise(resolve => setTimeout(resolve, 70)); filesystemFinished = true; return { discovered: 1, indexed: 0, unchanged: 1, deleted: 0, diagnostics: [] }; };
+  (coordinator as unknown as { derivationsCurrent(): boolean }).derivationsCurrent = () => true;
+  try {
+    await assert.rejects(() => coordinator.sync(), /dependency lane failed/);
+    assert.equal(filesystemFinished, true, "the successful sibling must drain before terminal failure is reported");
   } finally { coordinator.close(); runtime.close(); await cleanup(directory); }
 });
 

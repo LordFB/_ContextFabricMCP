@@ -8,8 +8,6 @@ import type { ContextFabricRuntime } from "./runtime.js";
 import { effectiveWorkerConcurrency, HEAVY_DERIVATION_WORKER_MEMORY_MB, saveConfig } from "./config.js";
 import { invalidateArtifactKnowledge } from "./invalidation.js";
 import { ABSOLUTE_MAX_FILE_BYTES, DEFAULT_MAX_FILE_BYTES, FilesystemIndexer, type SyncResult } from "../plugins/filesystem.js";
-import { syncDependencySources } from "../plugins/dependency-sources.js";
-import { syncConfiguredSources } from "../sources/configured.js";
 import { StructuredSourceExtractorPlugin } from "../plugins/structured-sources.js";
 import { PythonLanguagePlugin } from "../plugins/python-language.js";
 import { PhpLanguagePlugin } from "../plugins/php-language.js";
@@ -21,11 +19,21 @@ import { DomainResolverPlugin } from "../plugins/domain-resolver.js";
 import { RuntimeEvidencePlugin } from "../plugins/runtime-evidence.js";
 import type { IndexActivitySink, IndexActivityStage } from "./live.js";
 import type { JsonObject } from "../shared/types.js";
+import type { SourceSyncResult } from "../sources/types.js";
+import type { ParallelSourceTask } from "./source-sync-worker.js";
 
 export interface IndexOperationResult extends SyncResult { operationId: string; dependencySources: number; configuredSources: number; embeddings: number }
-interface StageProgress { current(): number; unit: string }
+interface StageProgress { current(): number; total?(): number | undefined; unit: string }
 type DerivationPluginId = "structured" | "python" | "php" | "javascript" | "typescript" | "architecture" | "domain" | "runtime" | "design";
 interface DerivationTask { stage: string; plugin: DerivationPluginId; table: string; unit: string; pluginConfig?: JsonObject }
+interface SourceWorkerLike {
+  on(event: "message", listener: (message: Record<string, unknown>) => void): this;
+  once(event: "error", listener: (error: Error) => void): this;
+  once(event: "exit", listener: (code: number) => void): this;
+}
+export interface IndexingCoordinatorOptions {
+  sourceWorkerFactory?: (task: ParallelSourceTask, memoryMb: number) => SourceWorkerLike;
+}
 export const DEFAULT_PROJECT_MAX_FILES = 250_000;
 
 /**
@@ -36,7 +44,7 @@ export class IndexingCoordinator {
   readonly filesystem: FilesystemIndexer;
   private currentOperationId: string | undefined;
   private readonly activeStages = new Set<string>();
-  constructor(private readonly runtime: ContextFabricRuntime, rootPath: string, private readonly logger: Logger, private readonly activity?: IndexActivitySink) {
+  constructor(private readonly runtime: ContextFabricRuntime, rootPath: string, private readonly logger: Logger, private readonly activity?: IndexActivitySink, private readonly options: IndexingCoordinatorOptions = {}) {
     const policy = runtime.config.resourcePolicy, eventsPerSecond = Math.max(1, policy?.activityEventsPerSecond ?? 12);
     const maxFiles = Math.max(1, Math.min(runtime.config.projectSource?.maxFiles ?? DEFAULT_PROJECT_MAX_FILES, 1_000_000));
     const maxFileBytes = Math.max(64 * 1024, Math.min(runtime.config.projectSource?.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES, ABSOLUTE_MAX_FILE_BYTES));
@@ -45,16 +53,29 @@ export class IndexingCoordinator {
 
   async sync(): Promise<IndexOperationResult> {
     return this.operation("project-refresh", async operationId => {
-      let filesystem: SyncResult = { discovered: 0, indexed: 0, unchanged: 0, deleted: 0, diagnostics: [] };
+      const emptyFilesystem: SyncResult = { discovered: 0, indexed: 0, unchanged: 0, deleted: 0, diagnostics: [] };
+      this.filesystem.resetProgress();
+      // TAS §§62–65: Core owns these three bounded lanes. Each side lane has an
+      // isolated runtime/SQLite connection; derivation remains behind the join.
+      const filesystemTask = this.runtime.config.projectSource?.enabled === false ? Promise.resolve(emptyFilesystem) : this.stage(operationId, "indexing:filesystem-sync", () => this.filesystem.sync(this.runtime.config.projectSource?.ignore ?? []), result => result.discovered, {
+        current: () => this.filesystem.progressState().current,
+        total: () => this.filesystem.progressState().total,
+        unit: "files"
+      });
+      const dependencyTask = this.stage(operationId, "discovery:dependencies", () => this.hasDependencySources() ? this.runSourceWorker<SyncResult[]>("dependencies") : Promise.resolve([]), results => results.reduce((sum, result) => sum + result.discovered, 0));
+      const configuredTask = this.stage(operationId, "discovery:external", () => this.hasConfiguredSources() ? this.runSourceWorker<SourceSyncResult[]>("configured") : Promise.resolve([]), results => results.reduce((sum, result) => sum + result.discovered, 0));
+      const lanes = await Promise.allSettled([filesystemTask, dependencyTask, configuredTask] as const);
+      const failed = lanes.find((lane): lane is PromiseRejectedResult => lane.status === "rejected");
+      if (failed) throw failed.reason;
+      const filesystem = (lanes[0] as PromiseFulfilledResult<SyncResult>).value;
+      const dependencies = (lanes[1] as PromiseFulfilledResult<SyncResult[]>).value;
+      const configured = (lanes[2] as PromiseFulfilledResult<SourceSyncResult[]>).value;
       if (this.runtime.config.projectSource?.enabled !== false) {
-        filesystem = await this.stage(operationId, "indexing:filesystem-sync", () => this.filesystem.sync(this.runtime.config.projectSource?.ignore ?? []), result => result.discovered);
         // The filesystem stage includes fingerprinting, parsing, extraction, and
         // persistence. Record discovery separately so dashboards do not label the
         // entire indexing duration as directory discovery.
         this.metric(operationId, "discovery", filesystem.discovered, filesystem.timings?.discoveryMs ?? 0, "completed", { measuredWithin: "indexing:filesystem-sync" });
       }
-      const dependencies = await this.stage(operationId, "discovery:dependencies", () => syncDependencySources(this.runtime, this.runtime.config, this.logger), results => results.reduce((sum, result) => sum + result.discovered, 0));
-      const configured = await this.stage(operationId, "discovery:external", () => syncConfiguredSources(this.runtime, this.runtime.config, this.logger), results => results.reduce((sum, result) => sum + result.discovered, 0));
       const changed = filesystem.indexed + filesystem.deleted + dependencies.reduce((sum, result) => sum + result.indexed + result.deleted, 0) + configured.reduce((sum, result) => sum + result.fetched + result.deleted, 0);
       if (changed > 0 || !this.derivationsCurrent()) await this.derive(operationId);
       else this.emit({ operationId, stage: "enrichment", action: "checking", label: "derivation-cache", detail: "No artifact or plugin-version changes; extraction, resolution, and enrichment remain current" });
@@ -138,6 +159,27 @@ export class IndexingCoordinator {
     return effectiveWorkerConcurrency(this.runtime.config);
   }
 
+  private hasDependencySources(): boolean { return Boolean(this.runtime.config.dependencySources?.some(source => source.enabled)); }
+  private hasConfiguredSources(): boolean { return Boolean(this.runtime.config.sources?.some(source => source.enabled)); }
+
+  private runSourceWorker<T>(task: ParallelSourceTask): Promise<T> {
+    const memoryMb = task === "dependencies" ? 512 : 256;
+    const worker = this.options.sourceWorkerFactory?.(task, memoryMb) ?? new Worker(new URL("./source-sync-worker.js", import.meta.url), {
+      name: `context-fabric-source-${task}`,
+      workerData: { config: this.runtime.config, task, memoryMb },
+      resourceLimits: { maxOldGenerationSizeMb: memoryMb }
+    });
+    return new Promise((resolve, reject) => {
+      let result: T | undefined, reportedError: Error | undefined, workerError: Error | undefined;
+      worker.on("message", message => { if (message.ok) result = message.result as T; else reportedError = new Error(String(message.error)); });
+      worker.once("error", error => { workerError = error; });
+      worker.once("exit", code => {
+        const error = reportedError ?? workerError ?? (result === undefined ? new Error(`${task} source worker exited ${code} without a result`) : code !== 0 ? new Error(`${task} source worker exited ${code}`) : undefined);
+        if (error) reject(error); else resolve(result!);
+      });
+    });
+  }
+
   private async runDerivationGroup(operationId: string, tasks: DerivationTask[], concurrency: number): Promise<void> {
     const queue = [...tasks], memoryRetries: DerivationTask[] = []; let failure: unknown;
     const runners = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
@@ -205,11 +247,12 @@ export class IndexingCoordinator {
   private async stage<T>(operationId: string, stage: string, work: () => Promise<T>, count: (result: T) => number, progress?: StageProgress): Promise<T> {
     const started = performance.now(), activityStage = stage.split(":")[0] as IndexActivityStage, baseline = progress?.current() ?? 0; this.assertMemoryBudget(stage);
     this.activeStages.add(stage);
-    this.emit({ operationId, stage: activityStage, action: "started", label: stage, detail: progress ? `${baseline.toLocaleString()} ${progress.unit} already indexed · preparing stage` : "Preparing stage" });
+    const initialTotal = progress?.total?.();
+    this.emit({ operationId, stage: activityStage, action: "started", label: stage, detail: progress ? `${baseline.toLocaleString()} ${progress.unit} already indexed · preparing stage` : "Preparing stage", ...(progress ? { progress: { current: baseline, ...(initialTotal !== undefined ? { total: initialTotal } : {}), unit: progress.unit } } : {}) });
     const heartbeat = this.activity ? setInterval(() => {
-      const elapsedSeconds = Math.max(1, Math.round((performance.now() - started) / 1_000)), memory = process.memoryUsage(), current = progress?.current(), added = current === undefined ? undefined : Math.max(0, current - baseline);
+      const elapsedSeconds = Math.max(1, Math.round((performance.now() - started) / 1_000)), memory = process.memoryUsage(), current = progress?.current(), total = progress?.total?.(), added = current === undefined ? undefined : Math.max(0, current - baseline);
       const output = current === undefined ? "processing" : `${current.toLocaleString()} ${progress!.unit} total${added ? ` · +${added.toLocaleString()} this stage` : " · scanning evidence"}`;
-      this.emit({ operationId, stage: activityStage, action: "checking", label: stage, detail: `${output} · ${elapsedSeconds}s elapsed · ${Math.round(memory.rss / 1_048_576)} MiB RSS · ${Math.round(memory.heapUsed / 1_048_576)} MiB heap` });
+      this.emit({ operationId, stage: activityStage, action: "checking", label: stage, detail: `${output} · ${elapsedSeconds}s elapsed · ${Math.round(memory.rss / 1_048_576)} MiB RSS · ${Math.round(memory.heapUsed / 1_048_576)} MiB heap`, ...(current !== undefined ? { progress: { current, ...(total !== undefined ? { total } : {}), unit: progress!.unit } } : {}) });
     }, 1_000) : undefined;
     heartbeat?.unref();
     try { const result = await work(), items = count(result); this.assertMemoryBudget(stage); this.metric(operationId, stage, items, performance.now() - started, "completed", {}); this.emit({ operationId, stage: activityStage, action: "completed", label: stage, detail: `${items} items`, graphChanged: items > 0 && activityStage !== "discovery" }); return result; }

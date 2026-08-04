@@ -12,6 +12,7 @@ export interface IndexActivity {
   coalesced?: number;
   graphChanged?: boolean;
   workerRssMb?: number;
+  progress?: { current: number; total?: number; unit: string };
 }
 export type IndexActivityInput = Omit<IndexActivity, "id" | "at" | "workerRssMb"> & { id?: string; at?: string; workerRssMb?: number };
 export type IndexActivitySink = (activity: IndexActivityInput) => void;

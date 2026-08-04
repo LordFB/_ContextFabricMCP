@@ -223,7 +223,7 @@ function registerIpc(): void {
   ipcMain.handle("context-fabric:operations", () => activeRuntime().knowledge.operations());
   ipcMain.handle("context-fabric:overview", () => activeRuntime().knowledge.overview());
   ipcMain.handle("context-fabric:live", async () => { const current = activeRuntime().config, profile = current.resourcePolicy?.profile ?? "shadow"; return { ...liveActivity.snapshot(), system: systemSnapshot(), refinement: { ...idleRefinementState }, profile, configuredConcurrency: current.workerConcurrency, effectiveConcurrency: effectiveWorkerConcurrency(current), graph: await activeRuntime().knowledge.liveGraph() }; });
-  ipcMain.handle("context-fabric:live-graph-page", (_event, before?: LiveGraphCursor) => activeRuntime().knowledge.liveGraph(512, before));
+  ipcMain.handle("context-fabric:live-graph-page", (_event, before?: LiveGraphCursor) => activeRuntime().knowledge.liveGraph(4_096, before));
   ipcMain.handle("context-fabric:set-resource-profile", async (_event, profile: "shadow" | "performance") => {
     if (!(["shadow", "performance"] as const).includes(profile)) throw new Error("Unsupported resource profile");
     if (liveActivity.snapshot().status === "active") throw new Error("Wait for active indexing to finish before changing Boost mode");

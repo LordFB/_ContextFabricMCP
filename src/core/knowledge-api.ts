@@ -28,7 +28,7 @@ export interface TraceView { startId: string; endId?: string; nodes: Record<stri
 export interface QualityView { metrics: Record<string, number>; rules: Record<string, unknown>[]; gaps: Record<string, unknown>[]; staleAnnotations: Record<string, unknown>[] }
 export interface OperationsView { statistics: Record<string, number>; sourceBreakdown: Record<string, number>; jobs: Record<string, unknown>[]; stages: Record<string, unknown>[]; diagnostics: Record<string, unknown>[] }
 export interface OverviewView { counts: { applications: number; domains: number; technologies: number; dataModels: number; components: number; tokens: number; runtimeTraces: number; openGaps: number; activeSources: number }; applications: string[]; technologies: string[]; sources: SourceHealth[] }
-export interface LiveGraphCursor { updatedAt: string; id: string }
+export interface LiveGraphCursor { updatedAt: string; id: string; phase?: "relationships" | "entities" }
 export interface LiveGraphView {
   nodes: Array<{ id: string; kind: string; name: string }>;
   edges: Array<{ id: string; type: string; sourceId: string; targetId: string; status: string; confidence: number }>;
@@ -77,7 +77,13 @@ export class SqliteKnowledgeApi implements KnowledgeApi {
     // R-014: every renderer transfer remains bounded. The desktop may merge
     // successive pages into its disposable GPU projection without changing the
     // canonical graph or asking SQLite for an uncontrolled full dump.
-    const bounded = Math.max(12, Math.min(limit, 1_000)), scanLimit = bounded * 2;
+    const bounded = Math.max(12, Math.min(limit, 4_096)), scanLimit = Math.max(1, Math.floor(bounded / 2));
+    if (before?.phase === "entities") {
+      const where = before.updatedAt ? "AND (updated_at,id) < (?,?)" : "";
+      const parameters = before.updatedAt ? [before.updatedAt, before.id, bounded + 1] : [bounded + 1];
+      const fetched = this.db.raw.prepare(`SELECT id,kind,name,updated_at FROM entities WHERE lifecycle='active' ${where} ORDER BY updated_at DESC,id DESC LIMIT ?`).all(...parameters), rows = fetched.slice(0, bounded), last = rows.at(-1), hasMore = fetched.length > bounded;
+      return { nodes: rows.map(row => ({ id: String(row.id), kind: String(row.kind), name: String(row.name) })), edges: [], ...(hasMore && last ? { cursor: { updatedAt: String(last.updated_at), id: String(last.id), phase: "entities" as const } } : {}), hasMore };
+    }
     const where = before ? "WHERE (r.updated_at,r.id) < (?,?)" : "";
     const parameters = before ? [before.updatedAt, before.id, scanLimit + 1] : [scanLimit + 1];
     const fetched = this.db.raw.prepare(`SELECT r.id,r.type,r.source_entity_id,r.target_entity_id,r.status,r.confidence,r.updated_at,
@@ -97,9 +103,13 @@ export class SqliteKnowledgeApi implements KnowledgeApi {
     // progressive rendering into O(pages * graph-size) work (R-014, TAS §117).
     const totals = before ? undefined : {
       nodes: Number(this.db.raw.prepare("SELECT COUNT(*) AS count FROM entities WHERE lifecycle='active'").get()?.count ?? 0),
-      edges: Number(this.db.raw.prepare("SELECT COUNT(*) AS count FROM relationships").get()?.count ?? 0)
+      edges: Number(this.db.raw.prepare("SELECT COUNT(*) AS count FROM relationships r JOIN entities source ON source.id=r.source_entity_id AND source.lifecycle='active' JOIN entities target ON target.id=r.target_entity_id AND target.lifecycle='active'").get()?.count ?? 0)
     };
-    return { nodes: [...nodes.values()], edges, ...(last ? { cursor: { updatedAt: String(last.updated_at), id: String(last.id) } } : {}), hasMore: fetched.length > scanLimit, ...(totals ? { totals } : {}) };
+    const relationshipHasMore = fetched.length > scanLimit;
+    const cursor: LiveGraphCursor = relationshipHasMore && last
+      ? { updatedAt: String(last.updated_at), id: String(last.id), phase: "relationships" }
+      : { updatedAt: "", id: "", phase: "entities" };
+    return { nodes: [...nodes.values()], edges, cursor, hasMore: true, ...(totals ? { totals } : {}) };
   }
   async inspect(entity: { id: string }): Promise<EntityInspection> {
     const row = this.db.raw.prepare("SELECT * FROM entities WHERE id=?").get(entity.id);

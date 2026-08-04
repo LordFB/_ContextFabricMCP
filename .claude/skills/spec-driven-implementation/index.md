@@ -114,7 +114,7 @@ SRS §21 orders M0 foundation, M1 filesystem/MCP, M2 topology, M3 sources,
 M4 identity, M5 design, M6 runtime, M7 context, M8 self-improvement, M9 optional
 AI, and M10 hardening. SRS §22 groups these as Useful, Connected, Deep, Adaptive.
 Acceptance scenarios are in SRS §25. `ImplementationStatus.md` reports M0–M10
-implemented and 49 tests passing; `RequirementCoverage.md` is the detailed audit.
+implemented and 52 tests passing; `RequirementCoverage.md` is the detailed audit.
 The current qualification gaps are the expanded current-revision NFR-010
 million-entity rerun and NFR-080 runtime evidence on native macOS/Linux.
 

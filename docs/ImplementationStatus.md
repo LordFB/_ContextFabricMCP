@@ -14,13 +14,13 @@ requirement-by-requirement audit (all 175 FR/NFR IDs are represented).
 | Knowledge | Separate artifacts/observations/entities/claims/concepts, typed graph, multi-source provenance, conflicts, annotations, human corrections, learned rules/gaps |
 | Architecture/design/runtime | Workspaces/frameworks, domains, design tokens/components/mappings/screenshots, OTel/HAR/Playwright/log/SQL/coverage traces |
 | Retrieval | Indexed exact/prefix and full-text search, graph traversal, concept mapping, optional local embeddings, evidence/confidence/freshness ranking, bounded Context Packs |
-| Interfaces | Read-only MCP stdio/HTTP and lazy-loaded Electron workbench using the same Knowledge API, including a system tray with live indexing status and lifecycle controls, explicit starting/indexing/refining/idle/error state, a push-driven Live view with a persisted Shadow/Boost resource-profile pill, keyset-paginated graph pages, reusable GPU buffers, and a 12k-node/24k-edge labeled interactive working set |
-| Operations | Shadow resource policy, streamed SQL-filtered plugin artifact traversal, metadata-gated no-read fingerprint fast path with up to 16 memory-aware concurrent lanes and watcher-forced content hashing, bulk primary-entity lookup, no-change/plugin-version derivation gating, larger bounded compiler batches, 64 MiB legacy content retention, cooperative 72% indexing checkpoints and 90% stage guards, 1.5 GiB default/4 GiB configurable indexing worker ceiling, correctly referenced awaited parser workers, capped workers/concurrency, detected infrastructure exits and durable memory checkpoints with at most two exponential-backoff restarts, deterministic 24-item idle-refinement batches with durable convergence cursors and foreground pause/reset, source enable/disable/refresh/remove, artifact/source/full rebuild, movable per-project index/blob storage, jobs, bounded live/stage/query metrics, diagnostics, integrity recovery, compaction/blob GC |
+| Interfaces | Read-only MCP stdio/HTTP and lazy-loaded Electron workbench using the same Knowledge API, including a system tray with live indexing status and lifecycle controls, explicit starting/indexing/refining/idle/error state, accessible exact progress where totals are known plus honest indeterminate extraction/resolution/enrichment states with live indexed-output counts, a push-driven Live view with a persisted Shadow/Boost resource-profile pill, bounded keyset-paginated graph pages, and reusable geometrically growing GPU buffers that progressively materialize the complete labeled graph without a fixed working-set cap |
+| Operations | Shadow resource policy, streamed SQL-filtered plugin artifact traversal, metadata-gated no-read fingerprint fast path with up to 16 memory-aware concurrent lanes and watcher-forced content hashing, bulk primary-entity lookup, no-change/plugin-version derivation gating, larger bounded compiler batches, 64 MiB legacy content retention, cooperative 72% indexing checkpoints and 90% stage guards, 1.5 GiB default/4 GiB configurable indexing worker ceiling, correctly referenced awaited parser workers, capped workers/concurrency, isolated 512 MiB dependency and 256 MiB configured-source workers running beside filesystem sync through separate WAL connections with an all-settled pre-derivation barrier, detected infrastructure exits and durable memory checkpoints with at most two exponential-backoff restarts, deterministic 24-item idle-refinement batches with durable convergence cursors and foreground pause/reset, source enable/disable/refresh/remove, artifact/source/full rebuild, movable per-project index/blob storage, jobs, bounded live/stage/query metrics, diagnostics, integrity recovery, compaction/blob GC |
 | Optional AI | Environment API keys, provider-owned OAuth device login/refresh/logout, OS-encrypted sessions, capability routing, preferred provider, budgets/data boundaries, evidence-grounded proposals |
 
 ## Verified gates
 
-- `npm test`: 49/49 passing. This includes all milestone gates, AS-001 through
+- `npm test`: 53/53 passing. This includes all milestone gates, AS-001 through
   AS-010, incremental/full equivalence, source failure isolation, optional-AI and
   optional-semantic operation, source-scoped dependencies, PostgreSQL/Python,
   source/rebuild controls, background orchestration, and multi-source provenance.
@@ -33,7 +33,9 @@ requirement-by-requirement audit (all 175 FR/NFR IDs are represented).
   oversized artifacts, parser-worker teardown after idle, and bounded
   crash/restart/exhaustion supervision. New scale gates verify indexed keyset
   graph pagination across 25,000 live relationships and bounded, persistent,
-  convergent idle refinement.
+  convergent idle refinement, deterministic index-to-radial graph spawning,
+  three-lane source synchronization, and sibling draining before terminal lane
+  failure.
 - `npm run benchmark:scale -- 100000 100000 100000` on the current revision:
   - 100,000 artifacts, 100,000 entities, and 100,000 relationships;
   - ingest 11.410 s; one-record update 4.415 ms;

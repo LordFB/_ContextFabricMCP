@@ -85,7 +85,7 @@ const missingPlatforms = requested.filter(platform => !outputs.some(output => ou
 if (missingPlatforms.length) throw new Error(`Electron Packager did not produce requested platform(s): ${missingPlatforms.join(", ")}`);
 
 async function bytes(directory) { let total = 0; for (const entry of await readdir(directory, { withFileTypes: true })) { const absolute = path.join(directory, entry.name); if (entry.isDirectory()) total += await bytes(absolute); else if (entry.isFile()) total += (await stat(absolute)).size; } return total; }
-const requiredAsarFiles = ["/assets/context-fabric-icon.png", "/dist/apps/desktop/main.js", "/dist/apps/desktop/credential-store.js", "/dist/core/indexing-worker.js", "/dist/core/derivation-worker.js", "/src/apps/desktop/index.html", "/src/apps/desktop/preload.cjs", "/src/apps/desktop/live-graph.bundle.js"];
+const requiredAsarFiles = ["/assets/context-fabric-icon.png", "/dist/apps/desktop/main.js", "/dist/apps/desktop/credential-store.js", "/dist/core/indexing-worker.js", "/dist/core/derivation-worker.js", "/dist/core/source-sync-worker.js", "/src/apps/desktop/index.html", "/src/apps/desktop/preload.cjs", "/src/apps/desktop/live-graph.bundle.js"];
 const manifest = [];
 for (const item of outputs) {
   const asarPath = item.platform === "darwin" ? path.join(item.directory, "Context Fabric.app", "Contents", "Resources", "app.asar") : path.join(item.directory, "resources", "app.asar");

@@ -131,6 +131,7 @@ export class FilesystemIndexer {
   private readonly parserConcurrency: number;
   private readonly discoveryConcurrency: number;
   private scanDiagnostics: string[] = [];
+  private syncProgress: { current: number; total?: number } = { current: 0 };
   constructor(private readonly runtime: ContextFabricRuntime, private readonly root: string, private readonly logger: Logger, private readonly options: FilesystemIndexerOptions = {}) {
     this.sourceId = stableId(runtime.config.project.id, "source", path.resolve(root));
     this.producer = { pluginId: "context.filesystem", pluginVersion: EXTRACTOR_VERSION, component: "extractor" };
@@ -146,9 +147,12 @@ export class FilesystemIndexer {
   }
 
   resourceState(): { parserWorkerActive: boolean; parserConcurrency: number; fingerprintConcurrency: number; discoveryConcurrency: number } { return { parserWorkerActive: this.analysis.active, parserConcurrency: this.parserConcurrency, fingerprintConcurrency: this.fingerprintConcurrency, discoveryConcurrency: this.discoveryConcurrency }; }
+  resetProgress(): void { this.syncProgress = { current: 0 }; }
+  progressState(): { current: number; total?: number } { return { ...this.syncProgress }; }
 
   async sync(extraIgnores: string[] = []): Promise<SyncResult> {
     this.scanDiagnostics = [];
+    this.resetProgress();
     const syncStartedMs = performance.now();
     this.activity.emit({ stage: "discovery", action: "started", label: FILE_SCAN_ACTIVITY_LABEL, detail: `0 files · ${this.root}` }, true);
     const gitignore = await readFile(path.join(this.root, ".gitignore"), "utf8").catch(() => "");
@@ -177,7 +181,7 @@ export class FilesystemIndexer {
           if (isHardIgnored(entry.name, entry.isFile()) || DEFAULT_IGNORE_NAMES.has(ignoreName) || defaultComplexMatcher.ignores(relative) || matcher.ignores(relative)) continue;
           if (entry.isDirectory()) directories.push({ absolute, relative });
           else if (entry.isFile()) {
-            files.push(absolute); this.activity.emit({ stage: "discovery", action: "checking", label: FILE_SCAN_ACTIVITY_LABEL, detail: `${files.length.toLocaleString()} files · ${relative}` });
+            files.push(absolute); this.syncProgress.current = files.length; this.activity.emit({ stage: "discovery", action: "checking", label: FILE_SCAN_ACTIVITY_LABEL, detail: `${files.length.toLocaleString()} files · ${relative}` });
             if (files.length % 4_096 === 0) { const memory = heapPressure(); if (memory.pressured) { discoveryMemoryBounded = true; directories.length = 0; discoveryDiagnostics.push(`Discovery paused at ${files.length} files because heap usage reached ${memory.usedMb}/${memory.limitMb} MiB.`); return; } }
             if (this.options.maxFiles !== undefined && files.length >= this.options.maxFiles) { directories.length = 0; return; }
           }
@@ -194,6 +198,7 @@ export class FilesystemIndexer {
       pump();
     });
     const discoveryCompletedMs = performance.now();
+    this.syncProgress = { current: 0, total: files.length };
     this.activity.emit({ stage: "discovery", action: "completed", label: FILE_SCAN_ACTIVITY_LABEL, detail: `${files.length.toLocaleString()} files · ${this.root}` }, true);
     this.upsertSource();
     const result: SyncResult = { discovered: files.length, indexed: 0, unchanged: 0, deleted: 0, diagnostics: discoveryDiagnostics };
@@ -208,11 +213,12 @@ export class FilesystemIndexer {
         const index = nextFile++; if (index >= files.length) return; const file = files[index]!;
         try { (await this.indexFile(file, false, priorByPath.get(filesystemKey(file)) ?? null)) ? result.indexed++ : result.unchanged++; }
         catch (error) { const message = `${file}: ${error instanceof Error ? error.message : String(error)}`; result.diagnostics.push(message); this.logger.log("warning", "Artifact indexing failed", { file, message }); }
-        processed++;
+        processed++; this.syncProgress.current = processed;
         if (processed % 64 === 0) { const memory = heapPressure(); if (memory.pressured) { indexingMemoryBounded = true; result.diagnostics.push(`Indexing checkpointed after ${processed}/${files.length} files because heap usage reached ${memory.usedMb}/${memory.limitMb} MiB; refresh again to resume incrementally.`); } }
       }
     };
     await Promise.all(Array.from({ length: Math.min(this.fingerprintConcurrency, files.length) }, () => runLane()));
+    this.syncProgress.current = processed;
     const indexingCompletedMs = performance.now();
     result.diagnostics.push(...this.scanDiagnostics);
     const indexed = this.runtime.database.raw.prepare("SELECT artifact_id, absolute_path FROM file_index_state WHERE source_id=?").all(this.sourceId);

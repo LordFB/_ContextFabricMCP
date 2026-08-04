@@ -36,7 +36,7 @@ The desktop also stays available from the system tray. Closing the dashboard hid
 
 Project discovery hard-excludes dotfiles, agent workspace directories (`.claude`, `.agents`, `.codex`, `.cursor`, and equivalent tool state), and transient `*.lock` files. Recognized dependency locks such as `yarn.lock`, `Cargo.lock`, and `composer.lock` remain part of the project corpus.
 
-Incremental fingerprinting retains SHA-256 content identities but uses persisted size/index time as a no-read fast path for files that have not changed. Up to 16 bounded read/hash lanes operate concurrently, scaled down against the indexing memory policy and maximum file size. Filesystem watch events force a content hash, and fingerprint activity ends before parsing/extraction begins.
+Incremental fingerprinting retains SHA-256 content identities but uses persisted size/index time as a no-read fast path for files that have not changed. Up to 16 bounded read/hash lanes operate concurrently, scaled down against the indexing memory policy and maximum file size. When configured, isolated dependency and external-source workers run beside the primary filesystem stage through separate WAL connections; all three lanes drain before derivation begins. Filesystem watch events force a content hash, and fingerprint activity ends before parsing/extraction begins.
 
 On first launch, the desktop asks for a project working directory before it
 creates configuration or index data. Settings remembers and can change that
@@ -52,10 +52,12 @@ migrates existing data before reopening the project.
 The desktop **Live** view streams bounded, real indexing lifecycle events, including an in-place files-scanned count during project discovery, and a
 clickable recent-connection graph without simulated activity. Startup explicitly
 reports whether the system is starting, indexing, refining, idle, or in error.
-Context Fabric keeps the labeled interactive graph to 12,000 nodes and 24,000
-edges; additional history remains available through keyset-paginated Knowledge
-API pages. GPU buffers are reused and progressive pages update only changed
-nodes and edges. During genuine idle time, small deterministic refinement batches
+Context Fabric progressively streams the complete labeled interactive graph
+through bounded, keyset-paginated Knowledge API pages. GPU buffers grow
+geometrically and are reused as pages arrive instead of imposing a fixed node or
+edge cap. New nodes use their incrementing graph index and the known
+total to spawn around a complete radial turn before simulation. During genuine
+idle time, small deterministic refinement batches
 add evidence-backed containment connections, persist their cursor, converge, and
 pause whenever foreground indexing begins. The
 default `shadow` resource policy lazy-starts the TypeScript parser, releases it
